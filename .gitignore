@@ -1,0 +1,31 @@
+# Catkin build outputs
+build/
+devel/
+install/
+src/CMakeLists.txt
+
+# Runtime logs & generated point clouds / bags
+logs/
+*.pcd
+*.bag
+
+# Per-package runtime directories (keep directory structure via .gitkeep)
+src/FAST_LIO/Log/*
+!src/FAST_LIO/Log/.gitkeep
+src/FAST_LIO/PCD/*
+!src/FAST_LIO/PCD/.gitkeep
+src/LiDAR_IMU_Init/Log/*
+!src/LiDAR_IMU_Init/Log/.gitkeep
+src/LiDAR_IMU_Init/PCD/*
+!src/LiDAR_IMU_Init/PCD/.gitkeep
+src/LiDAR_IMU_Init/result/*
+!src/LiDAR_IMU_Init/result/.gitkeep
+
+# Editor / OS / Python cache
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+__pycache__/
+*.pyc
