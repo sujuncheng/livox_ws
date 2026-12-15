@@ -50,8 +50,12 @@ class PX4_Realsense_Bridge {
   void odomCallback(const nav_msgs::Odometry& msg);
 
   bool flag_first_pose_received{false};
+  bool has_last_msg_stamp_{false};
+
+  double max_pose_age_{0.5};
 
   ros::Time last_callback_time;
+  ros::Time last_msg_stamp_;
 
 };
 }

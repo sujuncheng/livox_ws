@@ -16,7 +16,9 @@
 - **依赖精简**：从 `CMakeLists.txt` 和 `package.xml` 中移除了未使用的 `PCL`、`pcl_ros`、`mav_msgs`、`octomap`、`dynamic_reconfigure` 等冗余依赖，并修复了 `main()` 被重复编译进库与可执行文件的问题；
 - **节点健壮性修复**：
   - 修复状态线程的多线程数据竞争与退出时线程回收；
-  - 替换原 T265 离散协方差判断，改为连续位置方差判定并增加 `NaN`/`Inf` 校验；
+  - 校验四元数非零有限性并在转发前自动归一化；
+  - 增加里程计时间戳新鲜度与单调性校验（支持私有参数 `~max_pose_age`，默认 `0.5 s`），拦截卡死或过期的旧位姿帧；
+  - 替换原 T265 离散协方差判断，改为连续位置方差判定；将位置方差过大降级为 `MAV_STATE_CRITICAL`，仅在出现无效位姿/协方差或数据超时 `> 0.5 s` 时上报 `MAV_STATE_FLIGHT_TERMINATION`；
   - 对未填充的零 `twist` 自动置 `NaN`，防止误向 PX4 EKF2 发送虚假零速度；
   - 支持通过 `bridge_mavros.launch` 的 `enable_bridge:=false` 参数在标定阶段关闭里程计转发。
 

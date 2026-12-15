@@ -40,7 +40,6 @@
 #include <fstream>
 #include <csignal>
 #include <unistd.h>
-#include <Python.h>
 #include <so3_math.h>
 #include <ros/ros.h>
 #include <Eigen/Core>
@@ -624,6 +623,20 @@ void publish_odometry(const ros::Publisher & pubOdomAftMapped)
     q.setZ(odomAftMapped.pose.pose.orientation.z);
     transform.setRotation( q );
     br.sendTransform( tf::StampedTransform( transform, odomAftMapped.header.stamp, "camera_init", "body" ) );
+
+    // Broadcast body -> livox_frame using calibrated/estimated LiDAR-to-IMU extrinsics
+    // (p_body = offset_R_L_I * p_lidar + offset_T_L_I) so livox_frame is connected in the TF tree.
+    tf::Transform lidar_tf;
+    lidar_tf.setOrigin(tf::Vector3(state_point.offset_T_L_I(0),
+                                   state_point.offset_T_L_I(1),
+                                   state_point.offset_T_L_I(2)));
+    tf::Quaternion lidar_q(state_point.offset_R_L_I.coeffs()[0],
+                           state_point.offset_R_L_I.coeffs()[1],
+                           state_point.offset_R_L_I.coeffs()[2],
+                           state_point.offset_R_L_I.coeffs()[3]);
+    lidar_q.normalize();
+    lidar_tf.setRotation(lidar_q);
+    br.sendTransform(tf::StampedTransform(lidar_tf, odomAftMapped.header.stamp, "body", "livox_frame"));
 }
 
 void publish_path(const ros::Publisher pubPath)

@@ -1,3 +1,12 @@
+# 标定档案记录（换机/重装后请同步更新）:
+#   机型/雷达: Mid360s + PX4 飞控内置 IMU (/mavros/imu/data_raw)
+#   标定日期 : 待记录（外参与时间偏移来自 LiDAR_IMU_Init Refinement result）
+#
+# 室内/竞赛小场地调参参考:
+#   - preprocess.blind   : 如有桨叶/机架遮挡可调至 0.3 ~ 0.5
+#   - mapping.det_range  : 室内小场地可降至 20.0 ~ 40.0
+#   - dense_publish_en   : 无稠密点云/RViz 需求时可改为 false 节省算力
+
 common:
     lid_topic:  "/livox/lidar"
     imu_topic: "/mavros/imu/data_raw"   # 使用飞控高频原始imu (HIGHRES_IMU, 200Hz)

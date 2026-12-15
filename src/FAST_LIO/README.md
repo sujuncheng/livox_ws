@@ -10,11 +10,12 @@
 
 ## 精简与修复内容
 
-- **依赖适配**：已将消息类型与依赖全面切换为 `livox_ros_driver2`；
+- **依赖适配与清理**：已将消息类型与依赖全面切换为 `livox_ros_driver2`，并移除了未使用的 `PythonLibs` 与 `matplotlibcpp.h` 编译依赖；
 - **编译优化**：默认使用 `Release` 模式编译，并支持 x86_64 与 ARM64 机载平台启用 OpenMP 多核加速；
-- **里程计修复**：
+- **里程计与 TF 修复**：
   - 修正 `publish_odometry` 中协方差先发布后填充及行列索引错位的问题，严格按 ROS `[x, y, z, rx, ry, rz]` 顺序填充；
   - 将未填充的 `twist` 显式置为 `NaN`，防止 PX4 EKF2 误融合全零速度；
+  - 在 `publish_odometry` 中按当前外参同步广播 `body → livox_frame` TF，补齐 `livox_frame` 在 TF 树中的连接；
   - 仅在 `runtime_pos_log_enable` 为 `true` 时写入 `Log/` 调试文件，避免正常飞行时持续刷盘。
 
 ## 精简后目录结构
