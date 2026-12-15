@@ -90,6 +90,44 @@ rostopic echo /mavros/local_position/pose # 查看飞控融合后的本地位置
 
 ---
 
+## 对外接口契约（`start_px4_LIO.sh` 启动后）
+
+本工作空间作为底层**定位与飞控通信底座**，下游业务/控制工作空间（如 `uav_base_ws` 或各赛事工作空间）只需按以下标准 ROS 话题、服务与坐标系进行对接，无需修改本仓库代码：
+
+### 1. 下游常用订阅话题（状态与定位输出）
+
+| 话题名 | 消息类型 | 频率（约） | 说明 |
+| :--- | :--- | :---: | :--- |
+| `/mavros/state` | `mavros_msgs/State` | 1 Hz | 飞控连接状态、解锁状态（`armed`）与飞行模式（`mode`，如 `OFFBOARD`） |
+| `/mavros/local_position/pose` | `geometry_msgs/PoseStamped` | 30~50 Hz | **飞控 EKF2 融合后的本地位姿**（业务控制首选，坐标系 `map` / ENU） |
+| `/mavros/local_position/velocity_local` | `geometry_msgs/TwistStamped` | 30~50 Hz | 飞控本地坐标系速度 |
+| `/mavros/imu/data_raw` | `sensor_msgs/Imu` | 200 Hz | 飞控原始高频 IMU（启动脚本已自动通过 `set_message_interval 105 200` 开启） |
+| `/Odometry` | `nav_msgs/Odometry` | 10 Hz | FAST-LIO 实时激光-惯性里程计（`camera_init` → `body`） |
+| `/mavros/odometry/out` | `nav_msgs/Odometry` | 10 Hz | 经 `px4_realsense_bridge` 转发给 PX4 EKF2 的外部里程计（`odom` → `base_link`） |
+| `/livox/lidar` | `livox_ros_driver2/CustomMsg` | 10 Hz | Mid360/Mid360s 原始自定义格式点云 |
+| `/livox/imu` | `sensor_msgs/Imu` | 200 Hz | 雷达内置 IMU（加速度单位为 `g`） |
+| `/cloud_registered` | `sensor_msgs/PointCloud2` | 10 Hz | FAST-LIO 去畸变后的世界系配准点云（`camera_init`） |
+| `/cloud_registered_body` | `sensor_msgs/PointCloud2` | 10 Hz | FAST-LIO 去畸变后的机体系点云（`body`，可用于局部避障/规划） |
+
+### 2. 下游常用发布话题与服务（飞控控制入口）
+
+| 话题 / 服务名 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `/mavros/setpoint_position/local` | `geometry_msgs/PoseStamped` | 局部位置控制目标（`OFFBOARD` 模式下需持续发布 ≥ 2 Hz，推荐 20~50 Hz） |
+| `/mavros/setpoint_raw/local` | `mavros_msgs/PositionTarget` | 位置/速度/偏航角混合控制入口（高级控制/视觉伺服常用） |
+| `/mavros/cmd/arming` | `mavros_msgs/CommandBool` | 飞控解锁 / 上锁服务 |
+| `/mavros/set_mode` | `mavros_msgs/SetMode` | 切换飞行模式服务（如 `OFFBOARD`、`AUTO.LAND`） |
+| `/mavros/cmd/land` | `mavros_msgs/CommandTOL` | 飞控自主降落服务 |
+| `/mavros/param/set` | `mavros_msgs/ParamSet` | 动态修改 PX4 参数服务（如速度限幅 `MPC_XY_VEL_MAX` 等） |
+
+### 3. 坐标系与 TF 约定
+
+- **世界坐标系**：遵循 ROS/MAVROS 标准 **ENU**（`map` / `odom` / `camera_init`，X 东/前、Y 北/左、Z 向上，原点为启动时飞控位置）。
+- **机体坐标系**：遵循 **FLU**（`base_link` / `body`，X 机头前、Y 机身左、Z 机身上）。
+- **静态 TF**：`map` → `odom` → `camera_init`（零偏移静态变换，由 `tf2_ros/static_transform_publisher` 发布）；动态 TF：`map` → `base_link`（MAVROS 发布）、`camera_init` → `body`（FAST-LIO 发布）。
+
+---
+
 ## 雷达参数标定
 
 请先确保没有其他 MAVROS 节点占用飞控串口，然后在工作空间根目录执行：
