@@ -38,17 +38,13 @@ int8_t CacheIndex::GetFreeIndex(const uint8_t livox_lidar_type, const uint32_t h
   if (ret != 0) {
     return -1;
   }
-  {
-    std::lock_guard<std::mutex> lock(index_mutex_);
-    if (map_index_.find(key) != map_index_.end()) {
-      index = map_index_[key];
-      return 0;
-    }
+  std::lock_guard<std::mutex> lock(index_mutex_);
+  auto existing = map_index_.find(key);
+  if (existing != map_index_.end()) {
+    index = existing->second;
+    return 0;
   }
-
   {
-    printf("GetFreeIndex key:%s.\n", key.c_str());
-    std::lock_guard<std::mutex> lock(index_mutex_);
     for (size_t i = 0; i < kMaxSourceLidar; ++i) {
       if (!index_cache_[i]) {
         index_cache_[i] = 1;
@@ -78,8 +74,8 @@ int8_t CacheIndex::GetIndex(const uint8_t livox_lidar_type, const uint32_t handl
     return -1;
   }
 
+  std::lock_guard<std::mutex> lock(index_mutex_);
   if (map_index_.find(key) != map_index_.end()) {
-    std::lock_guard<std::mutex> lock(index_mutex_);
     index = map_index_[key];
     return 0;
   }
@@ -88,17 +84,6 @@ int8_t CacheIndex::GetIndex(const uint8_t livox_lidar_type, const uint32_t handl
 }
 
 int8_t CacheIndex::LvxGetIndex(const uint8_t livox_lidar_type, const uint32_t handle, uint8_t& index) {
-  std::string key;
-  int8_t ret = GenerateIndexKey(livox_lidar_type, handle, key);
-  if (ret != 0) {
-    return -1;
-  }
-
-  if (map_index_.find(key) != map_index_.end()) {
-    index = map_index_[key];
-    return 0;
-  }
-
   return GetFreeIndex(livox_lidar_type, handle, index);
 }
 
@@ -110,9 +95,9 @@ void CacheIndex::ResetIndex(LidarDevice *lidar) {
     return;
   }
 
+  std::lock_guard<std::mutex> lock(index_mutex_);
   if (map_index_.find(key) != map_index_.end()) {
     uint8_t index = map_index_[key];
-    std::lock_guard<std::mutex> lock(index_mutex_);
     map_index_.erase(key);
     index_cache_[index] = 0;
   }

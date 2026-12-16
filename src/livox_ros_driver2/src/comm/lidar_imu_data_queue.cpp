@@ -41,6 +41,7 @@ void LidarImuDataQueue::Push(ImuData* imu_data) {
   data.acc_z = imu_data->acc_z;
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (imu_data_queue_.size() >= 2048) imu_data_queue_.pop_front();
   imu_data_queue_.push_back(std::move(data));
 }
 

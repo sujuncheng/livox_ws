@@ -24,7 +24,6 @@ src/LiDAR_IMU_Init/result/*
 # Editor / OS / Python cache
 .vscode/
 .idea/
-.workbuddy/
 *.swp
 *~
 .DS_Store

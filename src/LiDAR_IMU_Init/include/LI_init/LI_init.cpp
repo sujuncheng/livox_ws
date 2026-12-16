@@ -1,4 +1,5 @@
 #include "LI_init.h"
+#include <stdexcept>
 
 /*
 Description: LI-Init: a temporal-spatial lidar-inertial initialization package
@@ -25,11 +26,11 @@ LI_Init::LI_Init()
 LI_Init::~LI_Init() = default;
 
 void LI_Init::set_IMU_state(const deque<CalibState> &IMU_states) {
-    IMU_state_group.assign(IMU_states.begin(), IMU_states.end() - 1);
+    IMU_state_group = IMU_states;
 }
 
 void LI_Init::set_Lidar_state(const deque<CalibState> &Lidar_states) {
-    Lidar_state_group.assign(Lidar_states.begin(), Lidar_states.end() - 1);
+    Lidar_state_group = Lidar_states;
 }
 
 void LI_Init::set_states_2nd_filter(const deque<CalibState> &IMU_states, const deque<CalibState> &Lidar_states) {
@@ -41,11 +42,11 @@ void LI_Init::set_states_2nd_filter(const deque<CalibState> &IMU_states, const d
 }
 
 void LI_Init::fout_before_filter() {
-    for (auto it_IMU = IMU_state_group.begin(); it_IMU != IMU_state_group.end() - 1; it_IMU++) {
+    for (auto it_IMU = IMU_state_group.begin(); it_IMU != IMU_state_group.end(); it_IMU++) {
         fout_before_filt_IMU << setprecision(15) << it_IMU->ang_vel.transpose() << " " << it_IMU->ang_vel.norm() << " "
                              << it_IMU->linear_acc.transpose() << " " << it_IMU->timeStamp << endl;
     }
-    for (auto it = Lidar_state_group.begin(); it != Lidar_state_group.end() - 1; it++) {
+    for (auto it = Lidar_state_group.begin(); it != Lidar_state_group.end(); it++) {
         fout_before_filt_Lidar << setprecision(15) << it->ang_vel.transpose() << " " << it->ang_vel.norm() << " "
                                << it->timeStamp << endl;
     }
@@ -81,15 +82,15 @@ void LI_Init::push_Lidar_CalibState(const M3D &rot, const V3D &omg, const V3D &l
 
 void LI_Init::downsample_interpolate_IMU(const double &move_start_time) {
 
-    while (IMU_state_group_ALL.front().timeStamp < move_start_time - 3.0)
+    while (!IMU_state_group_ALL.empty() && IMU_state_group_ALL.front().timeStamp < move_start_time - 3.0)
         IMU_state_group_ALL.pop_front();
-    while (Lidar_state_group.front().timeStamp < move_start_time - 3.0)
+    while (!Lidar_state_group.empty() && Lidar_state_group.front().timeStamp < move_start_time - 3.0)
         Lidar_state_group.pop_front();
 
 
-    //Original IMU measurements
-    deque<CalibState> IMU_states_all_origin;
-    IMU_states_all_origin.assign(IMU_state_group_ALL.begin(), IMU_state_group_ALL.end() - 1);
+    if (IMU_state_group_ALL.size() < 5 || Lidar_state_group.empty())
+        throw std::runtime_error("Insufficient IMU or LiDAR data");
+    const auto IMU_states_all_origin = IMU_state_group_ALL;
 
     //Mean filter to attenuate noise
     int mean_filt_size = 2;
@@ -102,26 +103,28 @@ void LI_Init::downsample_interpolate_IMU(const double &move_start_time) {
 
 
 
-    //Down-sample and interpolation，Fig.4 in the paper
-    for (int i = 0; i < Lidar_state_group.size(); i++) {
-        for (int j = 1; j < IMU_state_group_ALL.size(); j++) {
-            if (IMU_state_group_ALL[j - 1].timeStamp <= Lidar_state_group[i].timeStamp
-                && IMU_state_group_ALL[j].timeStamp > Lidar_state_group[i].timeStamp) {
-                CalibState IMU_state_interpolation;
-                double delta_t = IMU_state_group_ALL[j].timeStamp - IMU_state_group_ALL[j - 1].timeStamp;
-                double delta_t_right = IMU_state_group_ALL[j].timeStamp - Lidar_state_group[i].timeStamp;
-                double s = delta_t_right / delta_t;
-                IMU_state_interpolation.ang_vel = s * IMU_state_group_ALL[j - 1].ang_vel +
-                                                  (1 - s) * IMU_state_group_ALL[j].ang_vel;
-                IMU_state_interpolation.linear_acc = s * IMU_state_group_ALL[j - 1].linear_acc +
-                                                     (1 - s) * IMU_state_group_ALL[j].linear_acc;
-                push_IMU_CalibState(IMU_state_interpolation.ang_vel, IMU_state_interpolation.linear_acc,
-                                    Lidar_state_group[i].timeStamp);
-                break;
-            }
-        }
-    }
+    // Keep overlapping states only. Each pair must describe the same instant.
+    while (!Lidar_state_group.empty() &&
+           Lidar_state_group.front().timeStamp < IMU_state_group_ALL.front().timeStamp)
+        Lidar_state_group.pop_front();
+    while (!Lidar_state_group.empty() &&
+           Lidar_state_group.back().timeStamp > IMU_state_group_ALL.back().timeStamp)
+        Lidar_state_group.pop_back();
 
+    IMU_state_group.clear();
+    size_t j = 1;
+    for (const auto& lidar : Lidar_state_group) {
+        while (j < IMU_state_group_ALL.size() && IMU_state_group_ALL[j].timeStamp < lidar.timeStamp)
+            ++j;
+        if (j >= IMU_state_group_ALL.size()) throw std::runtime_error("No overlapping IMU data");
+        const auto& left = IMU_state_group_ALL[j - 1];
+        const auto& right = IMU_state_group_ALL[j];
+        const double dt = right.timeStamp - left.timeStamp;
+        if (!(dt > 0)) throw std::runtime_error("Non-increasing IMU timestamps");
+        const double w = (lidar.timeStamp - left.timeStamp) / dt;
+        push_IMU_CalibState((1 - w) * left.ang_vel + w * right.ang_vel,
+                            (1 - w) * left.linear_acc + w * right.linear_acc, lidar.timeStamp);
+    }
 }
 
 void LI_Init::central_diff() {
@@ -193,48 +196,34 @@ void LI_Init::xcorr_temporal_init(const double &odom_freq) {
 }
 
 void LI_Init::IMU_time_compensate(const double &lag_time, const bool &is_discard) {
+    if (!std::isfinite(lag_time)) throw std::runtime_error("Invalid IMU time offset");
     if (is_discard) {
-        //Discard first 10 Lidar estimations and corresponding IMU measurements due to long time interval
-        int i = 0;
-        while (i < 10) {
+        if (Lidar_state_group.size() <= 10 || IMU_state_group.size() <= 10)
+            throw std::runtime_error("Insufficient shared samples for time alignment");
+        for (int i = 0; i < 10; ++i) {
             Lidar_state_group.pop_front();
             IMU_state_group.pop_front();
-            i++;
         }
     }
-
-    auto it_IMU_state = IMU_state_group.begin();
-    for (; it_IMU_state != IMU_state_group.end() - 1; it_IMU_state++) {
-        it_IMU_state->timeStamp = it_IMU_state->timeStamp - lag_time;
-    }
-
-    while (Lidar_state_group.front().timeStamp < IMU_state_group.front().timeStamp)
+    for (auto& sample : IMU_state_group) sample.timeStamp -= lag_time;
+    while (!Lidar_state_group.empty() && !IMU_state_group.empty() &&
+           Lidar_state_group.front().timeStamp < IMU_state_group.front().timeStamp)
         Lidar_state_group.pop_front();
-    while (Lidar_state_group.front().timeStamp > IMU_state_group[1].timeStamp)
+    while (!Lidar_state_group.empty() && IMU_state_group.size() >= 2 &&
+           Lidar_state_group.front().timeStamp > IMU_state_group[1].timeStamp)
         IMU_state_group.pop_front();
-
-    //Align the size of two sequences
-    while (IMU_state_group.size() > Lidar_state_group.size())
-        IMU_state_group.pop_back();
-    while (IMU_state_group.size() < Lidar_state_group.size())
-        Lidar_state_group.pop_back();
+    const size_t n = std::min(IMU_state_group.size(), Lidar_state_group.size());
+    if (n < 3) throw std::runtime_error("Too few aligned samples after time compensation");
+    IMU_state_group.resize(n);
+    Lidar_state_group.resize(n);
 }
 
 void LI_Init::cut_sequence_tail() {
-    for (int i = 0; i < 20; ++i) {
-        Lidar_state_group.pop_back();
-        IMU_state_group.pop_back();
-    }
-    while (Lidar_state_group.front().timeStamp < IMU_state_group.front().timeStamp)
-        Lidar_state_group.pop_front();
-    while (Lidar_state_group.front().timeStamp > IMU_state_group[1].timeStamp)
-        IMU_state_group.pop_front();
-
-    //Align the size of two sequences
-    while (IMU_state_group.size() > Lidar_state_group.size())
-        IMU_state_group.pop_back();
-    while (IMU_state_group.size() < Lidar_state_group.size())
-        Lidar_state_group.pop_back();
+    if (Lidar_state_group.size() <= 20 || IMU_state_group.size() <= 20)
+        throw std::runtime_error("Insufficient samples to trim sequence");
+    Lidar_state_group.resize(Lidar_state_group.size() - 20);
+    IMU_state_group.resize(IMU_state_group.size() - 20);
+    IMU_time_compensate(0, false);
 }
 
 void LI_Init::acc_interpolate() {
@@ -260,6 +249,8 @@ void LI_Init::acc_interpolate() {
 void LI_Init::Butter_filt(const deque<CalibState> &signal_in, deque<CalibState> &signal_out) {
     LI_Init::Butterworth butter;
     butter.extend_num = 10 * (butter.Coeff_size - 1);
+    if (signal_in.size() <= static_cast<size_t>(butter.extend_num))
+        throw std::runtime_error("Not enough samples for Butterworth filter padding");
     auto it_front = signal_in.begin() + butter.extend_num;
     auto it_back = signal_in.end() - 1 - butter.extend_num;
 
@@ -295,6 +286,8 @@ void LI_Init::Butter_filt(const deque<CalibState> &signal_in, deque<CalibState> 
             auto it_sig_out = *(sig_out.begin() + i - jj);
             temp_state -= it_sig_out * butter.Coeff_a[jj];
         }
+        temp_state.timeStamp = sig_extended[i].timeStamp;
+        temp_state.rot_end = sig_extended[i].rot_end;
         sig_out[i] = temp_state;
     }
 
@@ -338,6 +331,7 @@ void LI_Init::solve_Rotation_only() {
     ceres::Solver::Options options_quat;
     ceres::Solver::Summary summary_quat;
     ceres::Solve(options_quat, &problem_rot, &summary_quat);
+    if (!summary_quat.IsSolutionUsable()) throw std::runtime_error("Ceres failed to find a usable solution");
     Eigen::Quaterniond q_LI(R_LI_quat[0], R_LI_quat[1], R_LI_quat[2], R_LI_quat[3]);
     Rot_Lidar_wrt_IMU = q_LI.matrix();
 }
@@ -379,6 +373,7 @@ void LI_Init::solve_Rot_bias_gyro(double &timediff_imu_wrt_lidar) {
     ceres::Solver::Options options_quat;
     ceres::Solver::Summary summary_quat;
     ceres::Solve(options_quat, &problem_ang_vel, &summary_quat);
+    if (!summary_quat.IsSolutionUsable()) throw std::runtime_error("Ceres failed to find a usable solution");
 
 
 
@@ -466,6 +461,7 @@ void LI_Init::solve_trans_biasacc_grav() {
     ceres::Solver::Options options_acc;
     ceres::Solver::Summary summary_acc;
     ceres::Solve(options_acc, &problem_acc, &summary_acc);
+    if (!summary_acc.IsSolutionUsable()) throw std::runtime_error("Ceres failed to find a usable solution");
 
 
     Eigen::Quaterniond q_GL0(R_GL0_quat[0], R_GL0_quat[1], R_GL0_quat[2], R_GL0_quat[3]);
@@ -495,28 +491,31 @@ void LI_Init::solve_trans_biasacc_grav() {
 }
 
 void LI_Init::normalize_acc(deque<CalibState> &signal_in) {
+    if (signal_in.size() < 10) throw std::runtime_error("Insufficient acceleration samples");
     V3D mean_acc(0, 0, 0);
 
     for (int i = 1; i < 10; i++) {
         mean_acc += (signal_in[i].linear_acc - mean_acc) / i;
     }
 
+    if (!mean_acc.allFinite() || mean_acc.norm() < 1e-6)
+        throw std::runtime_error("Invalid acceleration norm");
     for (int i = 0; i < signal_in.size(); i++) {
         signal_in[i].linear_acc = signal_in[i].linear_acc / mean_acc.norm() * G_m_s2;
     }
 }
 
-bool LI_Init::data_sufficiency_assess(MatrixXd &Jacobian_rot, int &frame_num, V3D &lidar_omg, int &orig_odom_freq,
+bool LI_Init::data_sufficiency_assess(M3D &Hessian_rot, int &frame_num, V3D &lidar_omg, int &orig_odom_freq,
                                       int &cut_frame_num) {
     //Calculation of Rotation Jacobian
     M3D lidar_omg_skew;
     lidar_omg_skew << SKEW_SYM_MATRX(lidar_omg);
-    Jacobian_rot.block<3, 3>(3 * frame_num, 0) = lidar_omg_skew;
+    // Accumulate J^T J directly. The frame counter is not a storage index.
+    Hessian_rot.noalias() += lidar_omg_skew.transpose() * lidar_omg_skew;
     bool data_sufficient = false;
 
     //Give a Data Appraisal every second
-    if (frame_num % orig_odom_freq * cut_frame_num == 0) {
-        M3D Hessian_rot = Jacobian_rot.transpose() * Jacobian_rot;
+    if (frame_num % (orig_odom_freq * cut_frame_num) == 0) {
         EigenSolver<M3D> es(Hessian_rot);
         V3D EigenValue = es.eigenvalues().real();
         M3D EigenVec_mat = es.eigenvectors().real();
@@ -540,11 +539,8 @@ bool LI_Init::data_sufficiency_assess(MatrixXd &Jacobian_rot, int &frame_num, V3
                                Rot_percent[1] < 0.99 ? Rot_percent[1] : 1,
                                Rot_percent[2] < 0.99 ? Rot_percent[2] : 1);
 
-        int axis[3];
-        axis[2] = max_element(maxPos, maxPos + 3) - maxPos;
-        axis[0] = min_element(maxPos, maxPos + 3) - maxPos;
-        axis[1] = 3 - (axis[0] + axis[2]);
-
+        int axis[3] = {0, 1, 2};
+        std::stable_sort(axis, axis + 3, [&](int a, int b) { return maxPos[a] < maxPos[b]; });
 
         clear(); //clear the screen
         printf("\033[3A\r");
@@ -628,6 +624,9 @@ void LI_Init::LI_Initialization(int &orig_odom_freq, int &cut_frame_num, double 
     acc_interpolate();
 
     solve_trans_biasacc_grav();
+    if (!Rot_Lidar_wrt_IMU.allFinite() || !Trans_Lidar_wrt_IMU.allFinite() ||
+        !gyro_bias.allFinite() || !acc_bias.allFinite() || !Grav_L0.allFinite())
+        throw std::runtime_error("Non-finite calibration result");
 
     printf(BOLDBLUE"============================================================ \n\n" RESET);
     double time_L_I = timediff_imu_wrt_lidar + time_delay_IMU_wtr_Lidar;

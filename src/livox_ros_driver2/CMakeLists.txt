@@ -41,7 +41,9 @@ if(APR_FOUND)
   message(STATUS "APR_LIBRARIES: ${APR_LIBRARIES}")
 endif()
 
-catkin_package(CATKIN_DEPENDS
+catkin_package(
+  INCLUDE_DIRS include
+  CATKIN_DEPENDS sensor_msgs
   roscpp rospy std_msgs message_runtime
   pcl_ros
 )
@@ -73,15 +75,15 @@ endif()
 link_directories(${PCL_LIBRARY_DIRS})
 add_definitions(${PCL_DEFINITIONS})
 
-add_executable(${PROJECT_NAME}_node "")
+add_library(${PROJECT_NAME}_objects OBJECT "")
 
-target_compile_options(${PROJECT_NAME}_node
+target_compile_options(${PROJECT_NAME}_objects
   PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wall>
 )
 
-add_dependencies(${PROJECT_NAME}_node ${PROJECT_NAME}_generate_messages_cpp)
+add_dependencies(${PROJECT_NAME}_objects ${PROJECT_NAME}_generate_messages_cpp)
 
-target_sources(${PROJECT_NAME}_node
+target_sources(${PROJECT_NAME}_objects
   PRIVATE
   src/driver_node.cpp
   src/lds.cpp
@@ -103,7 +105,7 @@ target_sources(${PROJECT_NAME}_node
   src/call_back/livox_lidar_callback.cpp
 )
 
-target_include_directories(${PROJECT_NAME}_node
+target_include_directories(${PROJECT_NAME}_objects
   PUBLIC
   ${catkin_INCLUDE_DIRS}
   ${PCL_INCLUDE_DIRS}
@@ -113,7 +115,7 @@ target_include_directories(${PROJECT_NAME}_node
   src
 )
 
-target_link_libraries(${PROJECT_NAME}_node
+set(DRIVER_LIBS
   ${LIVOX_LIDAR_SDK_LIBRARY}
   ${Boost_LIBRARY}
   ${catkin_LIBRARIES}
@@ -121,11 +123,29 @@ target_link_libraries(${PROJECT_NAME}_node
   ${APR_LIBRARIES}
 )
 
+add_executable(${PROJECT_NAME}_node $<TARGET_OBJECTS:${PROJECT_NAME}_objects>)
+target_link_libraries(${PROJECT_NAME}_node ${DRIVER_LIBS})
+
+if(CATKIN_ENABLE_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Separate executable, never installed. Replace SDK I/O only at test link time.
+  add_executable(livox_driver_offline EXCLUDE_FROM_ALL
+    test/mock_sdk.cpp $<TARGET_OBJECTS:${PROJECT_NAME}_objects>)
+  target_include_directories(livox_driver_offline PRIVATE
+    ${catkin_INCLUDE_DIRS} ${LIVOX_LIDAR_SDK_INCLUDE_DIR} 3rdparty src)
+  target_link_libraries(livox_driver_offline ${DRIVER_LIBS}
+    -Wl,--wrap=LivoxLidarSdkInit -Wl,--wrap=LivoxLidarSdkUninit
+    -Wl,--wrap=SetLivoxLidarInfoChangeCallback
+    -Wl,--wrap=LivoxLidarAddPointCloudObserver -Wl,--wrap=LivoxLidarRemovePointCloudObserver)
+endif()
+
 install(TARGETS ${PROJECT_NAME}_node
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
+
+install(DIRECTORY include/${PROJECT_NAME}/ DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
+install(DIRECTORY config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 
 install(DIRECTORY launch_ROS1/
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch_ROS1

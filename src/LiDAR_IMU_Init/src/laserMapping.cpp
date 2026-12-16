@@ -48,6 +48,7 @@
 #include <tf/transform_broadcaster.h>
 #include <livox_ros_driver2/CustomMsg.h>
 #include "preprocess.h"
+#include <livox_ros_driver2/sensor_buffer.h>
 #include <ikd-Tree/ikd_Tree.h>
 #include <LI_init/LI_init.h>
 
@@ -59,14 +60,12 @@ namespace plt = matplotlibcpp;
 #endif
 
 #define LASER_POINT_COV     (0.001)
-#define MAXN                (720000)
 #define PUBFRAME_PERIOD     (20)
 
 float DET_RANGE = 300.0f;
 const float MOV_THRESHOLD = 1.5f;
 
-mutex mtx_buffer;
-condition_variable sig_buffer;
+livox_ros_driver2::SensorBuffer<PointCloudXYZI::Ptr> sensors;
 
 string root_dir = ROOT_DIR;
 string map_file_path, lid_topic, imu_topic;
@@ -76,23 +75,22 @@ int iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudValidN
 
 double res_mean_last = 0.05;
 double gyr_cov = 0.1, acc_cov = 0.1, grav_cov = 0.0001, b_gyr_cov = 0.0001, b_acc_cov = 0.0001;
-double last_timestamp_lidar = 0, last_timestamp_imu = 0.0;
 double filter_size_surf_min = 0, filter_size_map_min = 0;
 double cube_len = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
 
 // Time Log Variables
 double kdtree_incremental_time = 0.0, kdtree_search_time = 0.0, kdtree_delete_time = 0.0;
 int kdtree_delete_counter = 0, kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0;
-double search_time_rec[100000];
 double match_time = 0, solve_time = 0, solve_const_H_time = 0;
 
 int lidar_type, pcd_save_interval = -1, pcd_index = 0;
-bool lidar_pushed, flg_reset, flg_exit = false, flg_EKF_inited = true;
+bool flg_EKF_inited = true;
 bool imu_en = true;
 bool scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
 bool runtime_pos_log = false, pcd_save_en = false, extrinsic_est_en = true, path_en = true;
 
 // LI Calib Parameters
+bool calibration_timed_out = false;
 bool cut_frame = true, data_accum_finished = false, data_accum_start = false, online_calib_finish = false, refine_print = false;
 int cut_frame_num = 1, orig_odom_freq = 10, frame_num = 0;
 double time_lag_IMU_wtr_lidar = 0.0, move_start_time = 0.0, online_calib_starts_time = 0.0, mean_acc_norm = 9.81;
@@ -104,13 +102,10 @@ ofstream fout_result;
 
 
 vector<BoxPointType> cub_needrm;
-deque<PointCloudXYZI::Ptr> lidar_buffer;
-deque<double> time_buffer;
-deque<sensor_msgs::Imu::Ptr> imu_buffer;
 vector<vector<int>> pointSearchInd_surf;
 vector<PointVector> Nearest_Points;
-bool point_selected_surf[100000] = {0};
-float res_last[100000] = {0.0};
+vector<unsigned char> point_selected_surf;
+vector<float> res_last;
 double total_residual;
 
 //surf feature in map
@@ -118,9 +113,9 @@ PointCloudXYZI::Ptr featsFromMap(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_undistort(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_down_body(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_down_world(new PointCloudXYZI());
-PointCloudXYZI::Ptr normvec(new PointCloudXYZI(100000, 1));
-PointCloudXYZI::Ptr laserCloudOri(new PointCloudXYZI(100000, 1));
-PointCloudXYZI::Ptr corr_normvect(new PointCloudXYZI(100000, 1));
+PointCloudXYZI::Ptr normvec(new PointCloudXYZI());
+PointCloudXYZI::Ptr laserCloudOri(new PointCloudXYZI());
+PointCloudXYZI::Ptr corr_normvect(new PointCloudXYZI());
 PointCloudXYZI::Ptr _featsArray;
 
 pcl::VoxelGrid<PointType> downSizeFilterSurf;
@@ -182,16 +177,6 @@ void calcBodyVar(Eigen::Vector3d &pb, const float range_inc,
     Eigen::Matrix<double, 3, 2> A = range * direction_hat * N;
     var = direction * range_var * direction.transpose() +
           A * direction_var * A.transpose();
-}
-
-void SigHandle(int sig) {
-    if (pcd_save_en && pcd_save_interval < 0){
-        all_points_dir = string(root_dir + "/PCD/PCD_all" + string(".pcd"));
-        pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-    }
-    flg_exit = true;
-    ROS_WARN("catch sig %d", sig);
-    sig_buffer.notify_all();
 }
 
 inline void dump_lio_state_to_log(FILE *fp) {
@@ -317,85 +302,46 @@ void lasermap_fov_segment() {
 double timediff_imu_wrt_lidar = 0.0;
 bool timediff_set_flg = false;
 
-void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg) {
-    mtx_buffer.lock();
-    double preprocess_start_time = omp_get_wtime();
-    scan_count++;
-    if (msg->header.stamp.toSec() < last_timestamp_lidar) {
-        ROS_WARN("lidar loop back, clear buffer");
-        lidar_buffer.clear();
-        time_buffer.clear();
-    }
-    last_timestamp_lidar = msg->header.stamp.toSec();
-
-    if (abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_buffer.empty()) {
+template <typename MsgPtr>
+void enqueue_scan(const MsgPtr& msg, bool split,
+                  void (Preprocess::*process)(const MsgPtr&, deque<PointCloudXYZI::Ptr>&,
+                                               deque<double>&, const int, int)) {
+    const double stamp = msg->header.stamp.toSec();
+    if (!sensors.startScan(stamp)) return;
+    if (!timediff_set_flg && sensors.lastImu() > 0) {
         timediff_set_flg = true;
-        timediff_imu_wrt_lidar = last_timestamp_imu - last_timestamp_lidar;
-        printf("Self sync IMU and LiDAR, HARD time lag is %.10lf \n \n", timediff_imu_wrt_lidar);
-    }
-
-    if (cut_frame) {
-        deque<PointCloudXYZI::Ptr> ptr;
-        deque<double> timestamp_lidar;
-        p_pre->process_cut_frame_livox(msg, ptr, timestamp_lidar, cut_frame_num, scan_count);
-
-        while (!ptr.empty() && !timestamp_lidar.empty()) {
-            lidar_buffer.push_back(ptr.front());
-            ptr.pop_front();
-            time_buffer.push_back(timestamp_lidar.front() / double(1000));//unit:s
-            timestamp_lidar.pop_front();
+        if (abs(sensors.lastImu() - stamp) > 1.0) {
+            timediff_imu_wrt_lidar = sensors.lastImu() - stamp;
+            sensors.shiftImu(timediff_imu_wrt_lidar);
         }
-    } else {
-        PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
-        p_pre->process(msg, ptr);
-        lidar_buffer.push_back(ptr);
-        time_buffer.push_back(last_timestamp_lidar);
     }
-    mtx_buffer.unlock();
-    sig_buffer.notify_all();
+    ++scan_count;
+    if (split) {
+        deque<PointCloudXYZI::Ptr> clouds;
+        deque<double> times;
+        ((*p_pre).*process)(msg, clouds, times, cut_frame_num, scan_count);
+        for (size_t i = 0; i < clouds.size() && i < times.size(); ++i)
+            sensors.pushScan(clouds[i], times[i] / 1000.0);
+    } else {
+        PointCloudXYZI::Ptr cloud(new PointCloudXYZI());
+        p_pre->process(msg, cloud);
+        sensors.pushScan(cloud, stamp);
+    }
+}
+
+void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg) {
+    if (livox_ros_driver2::validCloud(*msg))
+        enqueue_scan(msg, cut_frame, &Preprocess::process_cut_frame_livox);
 }
 
 void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg) {
-    mtx_buffer.lock();
-    scan_count++;
-    double preprocess_start_time = omp_get_wtime();
-    if (msg->header.stamp.toSec() < last_timestamp_lidar) {
-        ROS_ERROR("lidar loop back, clear Lidar buffer.");
-        lidar_buffer.clear();
-        time_buffer.clear();
-    }
-
-    last_timestamp_lidar = msg->header.stamp.toSec();
-    if (abs(last_timestamp_imu - last_timestamp_lidar) > 1.0 && !timediff_set_flg && !imu_buffer.empty()) {
-        timediff_set_flg = true;
-        timediff_imu_wrt_lidar = last_timestamp_imu - last_timestamp_lidar;
-        printf("Self sync IMU and LiDAR, HARD time lag is %.10lf \n \n", timediff_imu_wrt_lidar);
-    }
-
-    if (lidar_type == VELO || lidar_type == OUSTER || lidar_type == PANDAR && cut_frame) {
-        deque<PointCloudXYZI::Ptr> ptr;
-        deque<double> timestamp_lidar;
-        p_pre->process_cut_frame_pcl2(msg, ptr, timestamp_lidar, cut_frame_num, scan_count);
-        while (!ptr.empty() && !timestamp_lidar.empty()) {
-            lidar_buffer.push_back(ptr.front());
-            ptr.pop_front();
-            time_buffer.push_back(timestamp_lidar.front() / double(1000));//unit:s
-            timestamp_lidar.pop_front();
-        }
-    } else {
-        PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
-        p_pre->process(msg, ptr);
-        lidar_buffer.push_back(ptr);
-        time_buffer.push_back(msg->header.stamp.toSec());
-    }
-    mtx_buffer.unlock();
-    sig_buffer.notify_all();
+    enqueue_scan(msg, cut_frame && (lidar_type == VELO || lidar_type == OUSTER || lidar_type == PANDAR),
+                 &Preprocess::process_cut_frame_pcl2);
 }
 
-
 void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in, const ros::Publisher &pubIMU_sync) {
+    if (!livox_ros_driver2::validImu(*msg_in)) return;
     publish_count++;
-    mtx_buffer.lock();
 
 
     static double IMU_period, time_msg_in, last_time_msg_in;
@@ -424,101 +370,22 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in, const ros::Publisher &pub
 
     sensor_msgs::Imu::Ptr msg(new sensor_msgs::Imu(*msg_in));
 
-    //IMU Time Compensation
-    msg->header.stamp = ros::Time().fromSec(msg->header.stamp.toSec() - timediff_imu_wrt_lidar - time_lag_IMU_wtr_lidar);
-    double timestamp = msg->header.stamp.toSec();
-
-    if (timestamp < last_timestamp_imu) {
-        ROS_WARN("IMU loop back, clear IMU buffer.");
-        imu_buffer.clear();
-        Init_LI->IMU_buffer_clear();
-    }
-
-    last_timestamp_imu = timestamp;
-    imu_buffer.push_back(msg);
-
-    // push all IMU meas into Init_LI
-    if (!imu_en && !data_accum_finished)
+    const double stamp = time_msg_in - timediff_imu_wrt_lidar - time_lag_IMU_wtr_lidar;
+    if (!(stamp > 0 && stamp < 4294967296.0)) return;
+    msg->header.stamp.fromSec(stamp);
+    if (!sensors.pushImu(msg)) return;
+    if (!imu_en && !data_accum_finished) {
+        if (calibration_timed_out) return;
+        if (data_accum_start && stamp - move_start_time > 600.) {
+            // Enforce the limit even when no more scans are matched.
+            ROS_ERROR("Calibration data collection timed out. Previous result retained.");
+            calibration_timed_out = true;
+            return;
+        }
         Init_LI->push_ALL_IMU_CalibState(msg, mean_acc_norm);
-
-    mtx_buffer.unlock();
-    sig_buffer.notify_all();
-}
-
-bool sync_packages(MeasureGroup &meas) {
-    if (lidar_buffer.empty() || imu_buffer.empty())
-        return false;
-
-    /** push a lidar scan **/
-    if (!lidar_pushed) {
-        meas.lidar = lidar_buffer.front();
-
-        if (meas.lidar->points.size() <= 1) {
-            ROS_WARN("Too few input point cloud!\n");
-            lidar_buffer.pop_front();
-            time_buffer.pop_front();
-            return false;
-        }
-
-        meas.lidar_beg_time = time_buffer.front(); //unit:s
-
-        if (lidar_type == L515)
-            lidar_end_time = meas.lidar_beg_time;
-        else
-            lidar_end_time = meas.lidar_beg_time + meas.lidar->points.back().curvature / double(1000); //unit:s
-
-        lidar_pushed = true;
+        if (!data_accum_start) Init_LI->trim_before_motion();
     }
-
-    if (last_timestamp_imu < lidar_end_time)
-        return false;
-
-    /** push imu data, and pop from imu buffer **/
-    double imu_time = imu_buffer.front()->header.stamp.toSec();
-    meas.imu.clear();
-    while ((!imu_buffer.empty()) && (imu_time < lidar_end_time)) {
-        imu_time = imu_buffer.front()->header.stamp.toSec();
-        if (imu_time > lidar_end_time) break;
-        meas.imu.push_back(imu_buffer.front());
-        imu_buffer.pop_front();
-    }
-    lidar_buffer.pop_front();
-    time_buffer.pop_front();
-    lidar_pushed = false;
-    return true;
 }
-
-bool sync_packages_only_lidar(MeasureGroup &meas) {
-    if (lidar_buffer.empty())
-        return false;
-
-    /** push a lidar scan **/
-    if (!lidar_pushed) {
-        meas.lidar = lidar_buffer.front();
-
-        if (meas.lidar->points.size() <= 1) {
-            ROS_WARN("Too few input point cloud!\n");
-            lidar_buffer.pop_front();
-            time_buffer.pop_front();
-            return false;
-        }
-
-        meas.lidar_beg_time = time_buffer.front(); //unit:s
-
-        if (lidar_type == L515)
-            lidar_end_time = meas.lidar_beg_time;
-        else
-            lidar_end_time = meas.lidar_beg_time + meas.lidar->points.back().curvature / double(1000); //unit:s
-
-        lidar_pushed = true;
-    }
-
-    lidar_buffer.pop_front();
-    time_buffer.pop_front();
-    lidar_pushed = false;
-    return true;
-}
-
 
 int process_increments = 0;
 
@@ -819,6 +686,14 @@ int main(int argc, char **argv) {
     path.header.stamp = ros::Time().fromSec(lidar_end_time);
     path.header.frame_id = "camera_init";
 
+    if (Rot_LI_cov.size() != 3 || Trans_LI_cov.size() != 3 || orig_odom_freq <= 0 ||
+        cut_frame_num <= 0 || cut_frame_num > 128 || !(mean_acc_norm > 0) ||
+        !(Init_LI->data_accum_length > 0) || !(online_refine_time >= 0) ||
+        orig_odom_freq > std::numeric_limits<int>::max() / cut_frame_num) {
+        ROS_FATAL("Invalid calibration input parameters");
+        return 1;
+    }
+
     /*** variables definition ***/
     VD(DIM_STATE) solution;
     MD(DIM_STATE, DIM_STATE) G, H_T_H, I_STATE;
@@ -833,12 +708,13 @@ int main(int argc, char **argv) {
     _featsArray.reset(new PointCloudXYZI());
 
 
-    memset(point_selected_surf, true, sizeof(point_selected_surf));
-    memset(res_last, -1000.0f, sizeof(res_last));
+    if (p_pre->point_filter_num <= 0 || p_pre->N_SCANS < 1 || p_pre->N_SCANS > 128 ||
+        NUM_MAX_ITERATIONS <= 0 || !(filter_size_surf_min > 0) || !(filter_size_map_min > 0)) {
+        ROS_FATAL("Invalid preprocessing or mapping parameters");
+        return 1;
+    }
     downSizeFilterSurf.setLeafSize(filter_size_surf_min, filter_size_surf_min, filter_size_surf_min);
     downSizeFilterMap.setLeafSize(filter_size_map_min, filter_size_map_min, filter_size_map_min);
-    memset(point_selected_surf, true, sizeof(point_selected_surf));
-    memset(res_last, -1000.0f, sizeof(res_last));
 
     shared_ptr<ImuProcess> p_imu(new ImuProcess());
 
@@ -859,13 +735,18 @@ int main(int argc, char **argv) {
 
 
     // LI Init Related
-    MatrixXd Jaco_rot(30000, 3);
-    Jaco_rot.setZero();
+    M3D rotation_hessian = M3D::Zero();
 
     /*** debug record ***/
     ofstream fout_out;
     fout_out.open(DEBUG_FILE_DIR("mat_out.txt"), ios::out);
-    fout_result.open(RESULT_FILE_DIR("Initialization_result.txt"), ios::out);
+    const string result_file = RESULT_FILE_DIR("Initialization_result.txt");
+    const string pending_file = result_file + ".tmp";
+    fout_result.open(pending_file, ios::trunc);
+    if (!fout_result) {
+        ROS_ERROR_STREAM("Cannot write " << pending_file);
+        return 1;
+    }
     if (fout_out)
         cout << "~~~~" << ROOT_DIR << " file opened" << endl;
     else
@@ -874,42 +755,45 @@ int main(int argc, char **argv) {
 
     /*** ROS subscribe initialization ***/
     ros::Subscriber sub_pcl = p_pre->lidar_type == AVIA ? \
-        nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
-         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
+        nh.subscribe(lid_topic, 32, livox_pcl_cbk) : \
+         nh.subscribe(lid_topic, 32, standard_pcl_cbk);
 
     ros::Publisher pubIMU_sync = nh.advertise<sensor_msgs::Imu>
-            ("/livox/imu/async", 100000);
+            ("/livox/imu/async", 10);
     ros::Subscriber sub_imu = nh.subscribe<sensor_msgs::Imu>
-            (imu_topic, 200000, boost::bind(&imu_cbk, _1, pubIMU_sync));
+            (imu_topic, 1024, boost::bind(&imu_cbk, _1, pubIMU_sync));
 
 
     ros::Publisher pubLaserCloudFullRes = nh.advertise<sensor_msgs::PointCloud2>
-            ("/cloud_registered", 100000);
+            ("/cloud_registered", 10);
     ros::Publisher pubLaserCloudFullRes_body = nh.advertise<sensor_msgs::PointCloud2>
-            ("/cloud_registered_body", 100000);
+            ("/cloud_registered_body", 10);
     ros::Publisher pubLaserCloudEffect = nh.advertise<sensor_msgs::PointCloud2>
-            ("/cloud_effected", 100000);
+            ("/cloud_effected", 10);
     ros::Publisher pubLaserCloudMap = nh.advertise<sensor_msgs::PointCloud2>
-            ("/Laser_map", 100000);
+            ("/Laser_map", 10);
     ros::Publisher pubOdomAftMapped = nh.advertise<nav_msgs::Odometry>
-            ("/aft_mapped_to_init", 100000);
+            ("/aft_mapped_to_init", 10);
     ros::Publisher pubPath = nh.advertise<nav_msgs::Path>
-            ("/path", 100000);
+            ("/path", 10);
 
 //------------------------------------------------------------------------------------------------------
-    signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
-    bool status = ros::ok();
 
-    while (status) {
-        if (flg_exit) break;
+
+    while (ros::ok()) {
         ros::spinOnce();
-        if (sync_packages(Measures)) {
-            if (flg_reset) {
-                ROS_WARN("reset when rosbag play back.");
+        if (calibration_timed_out) return 1;
+        if (!ros::ok()) break;
+        if (sensors.next(Measures, lidar_end_time)) {
+            if (sensors.discontinuity()) {
+                if (data_accum_start && !online_calib_finish) {
+                    ROS_ERROR("Sensor discontinuity during calibration. Restart with continuous data.");
+                    return 1;
+                }
                 p_imu->Reset();
-                flg_reset = false;
-                continue;
+                Init_LI->IMU_buffer_clear();
+                sensors.acknowledge();
             }
 
             double t0, t1, t2, t3, t4, t5, match_start, solve_start, svd_time;
@@ -924,7 +808,7 @@ int main(int argc, char **argv) {
             p_imu->Process(Measures, state, feats_undistort);
             state_propagat = state;
 
-            if (feats_undistort->empty() || (feats_undistort == NULL)) {
+            if (!feats_undistort || feats_undistort->empty()) {
                 first_lidar_time = Measures.lidar_beg_time;
                 p_imu->first_lidar_time = first_lidar_time;
                 ROS_WARN("FAST-LIO not ready, no points stored.");
@@ -959,6 +843,8 @@ int main(int argc, char **argv) {
 
 
             /*** ICP and iterated Kalman filter update ***/
+            point_selected_surf.assign(feats_down_size, 0);
+            res_last.resize(feats_down_size);
             normvec->resize(feats_down_size);
             feats_down_world->resize(feats_down_size);
             euler_cur = RotMtoEuler(state.rot_end);
@@ -989,6 +875,7 @@ int main(int argc, char **argv) {
                 #ifdef MP_EN
                     omp_set_num_threads(MP_PROC_NUM);
                     #pragma omp parallel for
+                #endif
                 for (int i = 0; i < feats_down_size; i++) {
                     PointType &point_body = feats_down_body->points[i];
                     PointType &point_world = feats_down_world->points[i];
@@ -998,7 +885,6 @@ int main(int argc, char **argv) {
                     vector<float> pointSearchSqDis(NUM_MATCH_POINTS);
                     auto &points_near = Nearest_Points[i];
                     uint8_t search_flag = 0;
-                    double search_start = omp_get_wtime();
                     if (nearest_search_en) {
                         /** Find the closest surfaces in the map **/
                         ikdtree.Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis, 5);
@@ -1007,7 +893,6 @@ int main(int argc, char **argv) {
                         else
                             point_selected_surf[i] = !(pointSearchSqDis[NUM_MATCH_POINTS - 1] > 5);
 
-                        search_time_rec[i] = omp_get_wtime() - search_start;
                     }
 
                     res_last[i] = -1000.0f;
@@ -1039,12 +924,14 @@ int main(int argc, char **argv) {
                 effect_feat_num = 0;
                 for (int i = 0; i < feats_down_size; i++) {
                     if (point_selected_surf[i]) {
-                        laserCloudOri->points[effect_feat_num] = feats_down_body->points[i];
-                        corr_normvect->points[effect_feat_num] = normvec->points[i];
+                        laserCloudOri->push_back(feats_down_body->points[i]);
+                        corr_normvect->push_back(normvec->points[i]);
+                        total_residual += res_last[i];
                         effect_feat_num++;
                     }
                 }
 
+                if (!effect_feat_num) break;
                 res_mean_last = total_residual / effect_feat_num;
                 match_time = omp_get_wtime() - match_start;
                 solve_start = omp_get_wtime();
@@ -1113,6 +1000,10 @@ int main(int argc, char **argv) {
                 auto vec = state_propagat - state;
                 solution = K * meas_vec + vec - K * Hsub * vec.block<12, 1>(0, 0);
 
+                if (!solution.allFinite()) {
+                    effect_feat_num = 0;
+                    break;
+                }
                 //state update
                 state += solution;
 
@@ -1165,8 +1056,18 @@ int main(int argc, char **argv) {
             }
 
 
-            for (int i = 0; i < feats_down_size; i++) kdtree_search_time += search_time_rec[i];
-            #endif
+            if (!state.cov.allFinite() || !state.pos_end.allFinite() || !state.rot_end.allFinite() ||
+                !state.offset_R_L_I.allFinite() || !state.offset_T_L_I.allFinite() ||
+                !state.gravity.allFinite() || !state.vel_end.allFinite() ||
+                !state.bias_g.allFinite() || !state.bias_a.allFinite()) {
+                ROS_ERROR("Non-finite state during calibration. Previous result retained.");
+                return 1;
+            }
+            if (!effect_feat_num) {
+                state = state_propagat;
+                ROS_WARN_THROTTLE(1.0, "No valid registration, skipping scan");
+                continue;
+            }
             double t_update_end = omp_get_wtime();
 
             /******* Publish odometry *******/
@@ -1204,7 +1105,7 @@ int main(int argc, char **argv) {
                      << state.gravity.transpose() << " " << total_distance << endl;
 
             //Broadcast every second
-            if (imu_en && frame_num % orig_odom_freq * cut_frame_num == 0 && !online_calib_finish) {
+            if (p_imu->LI_init_done && frame_num % (orig_odom_freq * cut_frame_num) == 0 && !online_calib_finish) {
                 double online_calib_completeness = lidar_end_time - online_calib_starts_time;
                 online_calib_completeness =
                         online_calib_completeness < online_refine_time ? online_calib_completeness : online_refine_time;
@@ -1218,6 +1119,11 @@ int main(int argc, char **argv) {
                     print_refine_result();
                     fout_result << "Refinement result:" << endl;
                     fileout_calib_result();
+                    fout_result.close();
+                    if (!fout_result || std::rename(pending_file.c_str(), result_file.c_str()) != 0) {
+                        ROS_ERROR_STREAM("Failed to save " << result_file);
+                        return 1;
+                    }
                     string path = ros::package::getPath("lidar_imu_init");
                     path += "/result/Initialization_result.txt";
                     cout << endl  << "Initialization and refinement result is written to " << endl << BOLDGREEN << path << RESET <<endl;
@@ -1229,11 +1135,16 @@ int main(int argc, char **argv) {
                 //Push Lidar's Angular velocity and linear velocity
                 Init_LI->push_Lidar_CalibState(state.rot_end, state.bias_g, state.vel_end, lidar_end_time);
                 //Data Accumulation Sufficience Appraisal
-                data_accum_finished = Init_LI->data_sufficiency_assess(Jaco_rot, frame_num, state.bias_g,
+                data_accum_finished = Init_LI->data_sufficiency_assess(rotation_hessian, frame_num, state.bias_g,
                                                                        orig_odom_freq, cut_frame_num);
 
                 if (data_accum_finished) {
-                    Init_LI->LI_Initialization(orig_odom_freq, cut_frame_num, timediff_imu_wrt_lidar, move_start_time);
+                    try {
+                        Init_LI->LI_Initialization(orig_odom_freq, cut_frame_num, timediff_imu_wrt_lidar, move_start_time);
+                    } catch (const std::exception& e) {
+                        ROS_ERROR("Calibration stopped: %s. Previous result retained.", e.what());
+                        return 1;
+                    }
 
                     online_calib_starts_time = lidar_end_time;
 
@@ -1253,9 +1164,7 @@ int main(int argc, char **argv) {
                         cut_frame_num = 2;
 
                     time_lag_IMU_wtr_lidar = Init_LI->get_total_time_lag(); //Compensate IMU's time in the buffer
-                    for (int i = 0; i < imu_buffer.size(); i++) {
-                        imu_buffer[i]->header.stamp = ros::Time().fromSec(imu_buffer[i]->header.stamp.toSec()- time_lag_IMU_wtr_lidar);
-                    }
+                    sensors.shiftImu(time_lag_IMU_wtr_lidar);
 
                     p_imu->imu_en = imu_en;
                     p_imu->LI_init_done = true;
@@ -1271,14 +1180,15 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        status = ros::ok();
         rate.sleep();
     }
 
+    if (pcd_save_en && !pcl_wait_save->empty())
+        pcd_writer.writeBinary(root_dir + "/PCD/PCD_all.pcd", *pcl_wait_save);
     cout << endl << REDPURPLE << "[Exit]: Exit the process." <<RESET <<endl;
     if (!online_calib_finish) {
         cout << YELLOW << "[WARN]: Online refinement not finished yet." << RESET;
-        print_refine_result();
+        cout << endl;
     }
     return 0;
 }

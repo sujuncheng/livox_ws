@@ -28,7 +28,8 @@ namespace livox_ros {
 
 void Semaphore::Signal() {
   std::unique_lock<std::mutex> lock(mutex_);
-  ++count_;
+  // Each consumer drains every ready queue after waking.
+  count_ = 1;
   cv_.notify_one();
 }
 

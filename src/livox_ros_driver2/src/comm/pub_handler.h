@@ -76,7 +76,7 @@ class PubHandler {
  public:
   using PointCloudsCallback = std::function<void(PointFrame*, void *)>;
   using ImuDataCallback = std::function<void(ImuData*, void*)>;
-  using TimePoint = std::chrono::high_resolution_clock::time_point;
+  using TimePoint = std::chrono::steady_clock::time_point;
 
   PubHandler() {}
 
@@ -100,7 +100,7 @@ class PubHandler {
   std::condition_variable packet_condition_;
 
   //publish callback
-  void CheckTimer(uint32_t id);
+  void CheckTimer(uint32_t id, bool timestamp_sync);
   void PublishPointCloud();
   static void OnLivoxLidarPointCloudCallback(uint32_t handle, const uint8_t dev_type,
                                              LivoxLidarEthernetPacket *data, void *client_data);
@@ -127,7 +127,6 @@ class PubHandler {
   std::map<uint32_t, std::unique_ptr<LidarPubHandler>> lidar_process_handlers_;
   std::map<uint32_t, std::vector<PointXyzlt>> points_;
   std::map<uint32_t, LidarExtParameter> lidar_extrinsics_;
-  static std::atomic<bool> is_timestamp_sync_;
   uint16_t lidar_listen_id_ = 0;
 };
 

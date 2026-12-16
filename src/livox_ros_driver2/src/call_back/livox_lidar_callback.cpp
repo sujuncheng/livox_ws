@@ -42,16 +42,8 @@ void LivoxLidarCallback::LidarInfoChangeCallback(const uint32_t handle,
 
   LidarDevice* lidar_device = GetLidarDevice(handle, client_data);
   if (lidar_device == nullptr) {
-    std::cout << "found lidar not defined in the user-defined config, ip: " << IpNumToString(handle) << std::endl;
-    // add lidar device
-    uint8_t index = 0;
-    int8_t ret = lds_lidar->cache_index_.GetFreeIndex(kLivoxLidarType, handle, index);
-    if (ret != 0) {
-      std::cout << "failed to add lidar device, lidar ip: " << IpNumToString(handle) << std::endl;
-      return;
-    }
-    LidarDevice *p_lidar = &(lds_lidar->lidars_[index]);
-    p_lidar->lidar_type = kLivoxLidarType;
+    std::cout << "Ignoring lidar absent from lidar_configs: " << IpNumToString(handle) << std::endl;
+    return;
   } else {
     // set the lidar according to the user-defined config
     const UserLivoxLidarConfig& config = lidar_device->livox_config;
@@ -107,7 +99,7 @@ void LivoxLidarCallback::LidarInfoChangeCallback(const uint32_t handle,
   }
 
   std::cout << "begin to change work mode to 'Normal', handle: " << handle << std::endl;
-  SetLivoxLidarWorkMode(handle, kLivoxLidarNormal, WorkModeChangedCallback, nullptr);
+  SetLivoxLidarWorkMode(handle, kLivoxLidarNormal, WorkModeChangedCallback, lds_lidar);
   EnableLivoxLidarImuData(handle, LivoxLidarCallback::EnableLivoxLidarImuDataCallback, lds_lidar);
   return;
 }
@@ -116,10 +108,13 @@ void LivoxLidarCallback::WorkModeChangedCallback(livox_status status,
                                                  uint32_t handle,
                                                  LivoxLidarAsyncControlResponse *response,
                                                  void *client_data) {
+  auto* lds_lidar = static_cast<LdsLidar*>(client_data);
+  if (!lds_lidar || lds_lidar->IsRequestExit()) return;
   if (status != kLivoxLidarStatusSuccess) {
     std::cout << "failed to change work mode, handle: " << handle << ", try again..."<< std::endl;
     std::this_thread::sleep_for(std::chrono::seconds(1));
-    SetLivoxLidarWorkMode(handle, kLivoxLidarNormal, WorkModeChangedCallback, nullptr);
+    if (lds_lidar->IsRequestExit()) return;
+    SetLivoxLidarWorkMode(handle, kLivoxLidarNormal, WorkModeChangedCallback, lds_lidar);
     return;
   }
   std::cout << "successfully change work mode, handle: " << handle << std::endl;
@@ -153,8 +148,8 @@ void LivoxLidarCallback::SetDataTypeCallback(livox_status status, uint32_t handl
               << ", try again..." << std::endl;
   } else {
     std::cout << "failed to set data type, handle: " << handle
-              << ", return code: " << response->ret_code
-              << ", error key: " << response->error_key << std::endl;
+              << ", return code: " << (response ? int(response->ret_code) : -1)
+              << ", error key: " << (response ? int(response->error_key) : -1) << std::endl;
   }
   return;
 }
@@ -186,8 +181,8 @@ void LivoxLidarCallback::SetPatternModeCallback(livox_status status, uint32_t ha
               << ", try again..." << std::endl;
   } else {
     std::cout << "failed to set pattern mode, handle: " << handle
-              << ", return code: " << response->ret_code
-              << ", error key: " << response->error_key << std::endl;
+              << ", return code: " << (response ? int(response->ret_code) : -1)
+              << ", error key: " << (response ? int(response->error_key) : -1) << std::endl;
   }
   return;
 }
@@ -219,8 +214,8 @@ void LivoxLidarCallback::SetBlindSpotCallback(livox_status status, uint32_t hand
               << ", try again..." << std::endl;
   } else {
     std::cout << "failed to set blind spot, handle: " << handle
-              << ", return code: " << response->ret_code
-              << ", error key: " << response->error_key << std::endl;
+              << ", return code: " << (response ? int(response->ret_code) : -1)
+              << ", error key: " << (response ? int(response->error_key) : -1) << std::endl;
   }
   return;
 }
@@ -252,8 +247,8 @@ void LivoxLidarCallback::SetDualEmitCallback(livox_status status, uint32_t handl
               << ", try again..." << std::endl;
   } else {
     std::cout << "failed to set dual emit mode, handle: " << handle
-              << ", return code: " << response->ret_code
-              << ", error key: " << response->error_key << std::endl;
+              << ", return code: " << (response ? int(response->ret_code) : -1)
+              << ", error key: " << (response ? int(response->error_key) : -1) << std::endl;
   }
   return;
 }
@@ -325,6 +320,7 @@ LidarDevice* LivoxLidarCallback::GetLidarDevice(const uint32_t handle, void* cli
   }
 
   LdsLidar* lds_lidar = static_cast<LdsLidar*>(client_data);
+  if (lds_lidar->IsRequestExit()) return nullptr;
   uint8_t index = 0;
   int8_t ret = lds_lidar->cache_index_.GetIndex(kLivoxLidarType, handle, index);
   if (ret != 0) {

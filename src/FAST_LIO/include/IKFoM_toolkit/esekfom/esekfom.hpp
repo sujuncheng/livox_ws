@@ -1616,7 +1616,7 @@ public:
 	}
 	
 	//iterated error state EKF update modified for one specific system.
-	void update_iterated_dyn_share_modified(double R, double &solve_time) {
+	bool update_iterated_dyn_share_modified(double R, double &solve_time) {
 		
 		dyn_share_datastruct<scalar_type> dyn_share;
 		dyn_share.valid = true;
@@ -1814,6 +1814,7 @@ public:
 			//K_x = K_ * h_x_;
 			Matrix<scalar_type, n, 1> dx_ = K_h + (K_x - Matrix<scalar_type, n, n>::Identity()) * dx_new; 
 			state x_before = x_;
+			if (!dx_.allFinite()) break;
 			x_.boxplus(dx_);
 			dyn_share.converge = true;
 			for(int i = 0; i < n ; i++)
@@ -1924,10 +1925,15 @@ public:
 					P_ = L_ - K_x.template block<n, 12>(0, 0) * P_.template block<12, n>(0, 0);
 				//}
 				solve_time += omp_get_wtime() - solve_start;
-				return;
+				if (P_.allFinite() && (P_.diagonal().array() >= 0).all()) return true;
+				break;
 			}
 			solve_time += omp_get_wtime() - solve_start;
 		}
+		// Failed or incomplete iteration: keep only the IMU prediction.
+		x_ = x_propagated;
+		P_ = P_propagated;
+		return false;
 	}
 
 	void change_x(state &input_state)

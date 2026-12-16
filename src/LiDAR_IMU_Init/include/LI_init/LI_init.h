@@ -79,13 +79,7 @@ struct CalibState {
         return *this;
     };
 
-    CalibState &operator=(const CalibState &b) {
-        this->ang_vel = b.ang_vel;
-        this->ang_acc = b.ang_acc;
-        this->linear_vel = b.linear_vel;
-        this->linear_acc = b.linear_acc;
-        return *this;
-    };
+    CalibState &operator=(const CalibState&) = default;
 };
 
 struct Angular_Vel_Cost_only_Rot {
@@ -256,7 +250,7 @@ public:
 
     void normalize_acc(deque<CalibState> &signal_in);
 
-    bool data_sufficiency_assess(MatrixXd &Jacobian_rot, int &frame_num, V3D &lidar_omg, int &orig_odom_freq,
+    bool data_sufficiency_assess(M3D &Hessian_rot, int &frame_num, V3D &lidar_omg, int &orig_odom_freq,
                                  int &cut_frame_num);
 
     void solve_Rotation_only();
@@ -306,6 +300,12 @@ public:
 
     inline V3D get_acc_bias() {
         return acc_bias;
+    }
+
+    void trim_before_motion() {
+        while (IMU_state_group_ALL.size() > 1 &&
+               IMU_state_group_ALL.front().timeStamp < IMU_state_group_ALL.back().timeStamp - 3.)
+            IMU_state_group_ALL.pop_front();
     }
 
     inline void IMU_buffer_clear() {

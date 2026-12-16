@@ -81,9 +81,9 @@ class ImuProcess
   V3D mean_acc;
   V3D mean_gyr;
   V3D angvel_last;
-  V3D acc_s_last;
-  double last_lidar_end_time_;
-  double time_last_scan;
+  V3D acc_s_last = Zero3d;
+  double last_lidar_end_time_ = 0;
+  double time_last_scan = 0;
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
@@ -111,12 +111,15 @@ ImuProcess::~ImuProcess() {}
 
 void ImuProcess::Reset() 
 {
-  ROS_WARN("Reset ImuProcess");
+  b_first_frame_ = true;
+  time_last_scan = 0;
   mean_acc      = V3D(0, 0, -1.0);
   mean_gyr      = V3D(0, 0, 0);
   angvel_last       = Zero3d;
   imu_need_init_    = true;
   init_iter_num     = 1;
+  last_lidar_end_time_ = 0;
+  acc_s_last.setZero();
   v_imu_.clear();
   IMUpose.clear();
   last_imu_.reset(new sensor_msgs::Imu());
@@ -193,6 +196,11 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, StatesGroup &state_inout, in
     N ++;
   }
 
+  if (!mean_acc.allFinite() || mean_acc.norm() < 1e-6) {
+    ROS_WARN_THROTTLE(1.0, "Cannot initialize gravity from IMU");
+    Reset();
+    return;
+  }
   state_inout.gravity = - mean_acc / mean_acc.norm() * G_m_s2;
   state_inout.rot_end = Eye3d;
   state_inout.bias_g.setZero();
@@ -217,7 +225,11 @@ void ImuProcess::Forward_propagation_without_imu(const MeasureGroup &meas, State
         b_first_frame_ = false;
     } else {
         dt = pcl_beg_time - time_last_scan;
-        time_last_scan = pcl_beg_time;
+    }
+    time_last_scan = pcl_beg_time;
+    if (!(dt > 0 && dt <= 1.0)) {
+        pcl_out.clear();
+        return;
     }
 
     /* covariance propagation */
@@ -370,6 +382,10 @@ void ImuProcess::propagation_and_undist(const MeasureGroup &meas, StatesGroup &s
     IMUpose.push_back(set_pose6d(offs_t, acc_imu, angvel_avr, vel_imu, pos_imu, R_imu));
   }
 
+  if (IMUpose.size() < 2) {
+    pcl_out.clear();
+    return;
+  }
   /*** calculated the pos and attitude prediction at the frame-end ***/
   double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
   dt = note * (pcl_end_time - imu_end_time);
@@ -422,7 +438,7 @@ void ImuProcess::propagation_and_undist(const MeasureGroup &meas, StatesGroup &s
         it_pcl->y = P_compensate(1);
         it_pcl->z = P_compensate(2);
 
-        if (it_pcl == pcl_out.points.begin()) break;
+        if (it_pcl == pcl_out.points.begin()) return;
       }
     }
   }
@@ -432,6 +448,7 @@ void ImuProcess::propagation_and_undist(const MeasureGroup &meas, StatesGroup &s
 
 void ImuProcess::Process(const MeasureGroup &meas, StatesGroup &stat, PointCloudXYZI::Ptr cur_pcl_un_)
 {
+  cur_pcl_un_->clear();
   if (imu_en)
   {
     if(meas.imu.empty())  return;
@@ -464,6 +481,7 @@ void ImuProcess::Process(const MeasureGroup &meas, StatesGroup &stat, PointCloud
             cov_acc = cov_acc_scale;
             cov_gyr = cov_gyr_scale;
         }
+        last_lidar_end_time_ = meas.imu.back()->header.stamp.toSec();
         return;
     }
     propagation_and_undist(meas, stat, *cur_pcl_un_);

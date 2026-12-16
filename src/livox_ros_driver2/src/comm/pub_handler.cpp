@@ -31,8 +31,6 @@
 
 namespace livox_ros {
 
-std::atomic<bool> PubHandler::is_timestamp_sync_;
-
 PubHandler &pub_handler() {
   static PubHandler handler;
   return handler;
@@ -60,6 +58,7 @@ void PubHandler::Uninit() {
 
 void PubHandler::RequestExit() {
   is_quit_.store(true);
+  packet_condition_.notify_all();
 }
 
 void PubHandler::SetPointCloudConfig(const double publish_freq) {
@@ -98,24 +97,24 @@ void PubHandler::SetPointCloudsCallback(PointCloudsCallback cb, void* client_dat
 void PubHandler::OnLivoxLidarPointCloudCallback(uint32_t handle, const uint8_t dev_type,
                                                 LivoxLidarEthernetPacket *data, void *client_data) {
   PubHandler* self = (PubHandler*)client_data;
-  if (!self) {
+  if (!self || self->is_quit_ || !data || data->length < offsetof(LivoxLidarEthernetPacket, data)) {
     return;
   }
 
-  if (data->time_type != kTimestampTypeNoSync) {
-    is_timestamp_sync_.store(true);
-  } else {
-    is_timestamp_sync_.store(false);
-  }
+  // Only configured devices may contribute data or affect publishing.
+  if (self->lidar_extrinsics_.find(handle) == self->lidar_extrinsics_.end()) return;
 
+  const uint64_t stamp = GetEthPacketTimestamp(data->time_type, data->timestamp, sizeof(data->timestamp));
+  if (!stamp || stamp / kNsPerSecond > UINT32_MAX) return;
+  const size_t length = data->length - offsetof(LivoxLidarEthernetPacket, data);
   if (data->data_type == kLivoxLidarImuData) {
+    if (length < sizeof(RawImuPoint)) return;
     if (self->imu_callback_) {
       RawImuPoint* imu = (RawImuPoint*) data->data;
       ImuData imu_data;
       imu_data.lidar_type = static_cast<uint8_t>(LidarProtoType::kLivoxLidarType);
       imu_data.handle = handle;
-      imu_data.time_stamp = GetEthPacketTimestamp(data->time_type,
-                                                  data->timestamp, sizeof(data->timestamp));
+      imu_data.time_stamp = stamp;
       imu_data.gyro_x = imu->gyro_x;
       imu_data.gyro_y = imu->gyro_y;
       imu_data.gyro_z = imu->gyro_z;
@@ -126,8 +125,19 @@ void PubHandler::OnLivoxLidarPointCloudCallback(uint32_t handle, const uint8_t d
     }
     return;
   }
+  size_t point_size;
+  switch (data->data_type) {
+    case kLivoxLidarCartesianCoordinateHighData: point_size = sizeof(LivoxLidarCartesianHighRawPoint); break;
+    case kLivoxLidarCartesianCoordinateLowData: point_size = sizeof(LivoxLidarCartesianLowRawPoint); break;
+    case kLivoxLidarSphericalCoordinateData: point_size = sizeof(LivoxLidarSpherPoint); break;
+    case kLivoxLidarDoubleEchoData: point_size = sizeof(LivoxLidarDoubleEchoRawPoint); break;
+    default: return;
+  }
+  if (!data->dot_num || data->dot_num > length / point_size) return;
   RawPacket packet = {};
   packet.handle = handle;
+  packet.timestamp_sync = data->time_type == kTimestampTypeGptpOrPtp ||
+                          data->time_type == kTimestampTypeGps;
   packet.lidar_type = LidarProtoType::kLivoxLidarType;
   packet.extrinsic_enable = false; 
   if (dev_type == LivoxLidarDeviceType::kLivoxLidarTypeIndustrialHAP) {
@@ -140,15 +150,14 @@ void PubHandler::OnLivoxLidarPointCloudCallback(uint32_t handle, const uint8_t d
   packet.data_type = data->data_type;
   packet.point_num = data->dot_num;
   packet.point_interval = data->time_interval * 100 / data->dot_num;  //ns
-  packet.time_stamp = GetEthPacketTimestamp(data->time_type,
-                                            data->timestamp, sizeof(data->timestamp));
-  uint32_t length = data->length - sizeof(LivoxLidarEthernetPacket) + 1;
+  packet.time_stamp = stamp;
   packet.raw_data.insert(packet.raw_data.end(), data->data, data->data + length);
   {
     std::unique_lock<std::mutex> lock(self->packet_mutex_);
-    self->raw_packet_queue_.push_back(packet);
+    if (self->raw_packet_queue_.size() >= 4096) self->raw_packet_queue_.pop_front();
+    self->raw_packet_queue_.push_back(std::move(packet));
   }
-    self->packet_condition_.notify_one();
+  self->packet_condition_.notify_one();
 
   return;
 }
@@ -161,17 +170,23 @@ void PubHandler::PublishPointCloud() {
   return;
 }
 
-void PubHandler::CheckTimer(uint32_t id) {
-
-  if (PubHandler::is_timestamp_sync_.load()) { // Enable time synchronization
+void PubHandler::CheckTimer(uint32_t id, bool timestamp_sync) {
+  if (timestamp_sync) { // Enable time synchronization
     auto& process_handler = lidar_process_handlers_[id];
     uint64_t recent_time_ms = process_handler->GetRecentTimeStamp() / kRatioOfMsToNs;
-    if ((recent_time_ms % publish_interval_ms_ != 0) || recent_time_ms == 0) {
+    const uint64_t recent = process_handler->GetRecentTimeStamp();
+    const uint64_t base = process_handler->GetLidarBaseTime();
+    if (recent < base) {
+      // Never assemble a cloud across a clock reset.
+      std::vector<PointXyzlt> discarded;
+      process_handler->GetLidarPointClouds(discarded);
       return;
     }
-
-    uint64_t diff = process_handler->GetRecentTimeStamp() - process_handler->GetLidarBaseTime();
-    if (diff < publish_interval_tolerance_) {
+    const uint64_t diff = recent - base;
+    // A lost packet can skip the exact millisecond boundary.
+    if (process_handler->GetLidarPointCloudsSize() < 500000 &&
+        (diff < publish_interval_tolerance_ ||
+         (recent_time_ms % publish_interval_ms_ != 0 && diff < 2 * publish_interval_))) {
       return;
     }
 
@@ -193,7 +208,7 @@ void PubHandler::CheckTimer(uint32_t id) {
       frame_.lidar_num = 0;
     }
   } else { // Disable time synchronization
-    auto now_time = std::chrono::high_resolution_clock::now();
+    auto now_time = std::chrono::steady_clock::now();
     //First Set
     static bool first = true;
     if (first) {
@@ -205,6 +220,9 @@ void PubHandler::CheckTimer(uint32_t id) {
       return;
     }
     last_pub_time_ += std::chrono::nanoseconds(publish_interval_);
+    if (now_time - last_pub_time_ >= std::chrono::nanoseconds(publish_interval_)) {
+      last_pub_time_ = now_time;
+    }
     for (auto &process_handler : lidar_process_handlers_) {
       frame_.base_time[frame_.lidar_num] = process_handler.second->GetLidarBaseTime();
       uint32_t handle = process_handler.first;
@@ -237,12 +255,13 @@ void PubHandler::RawDataProcess() {
           continue;
         }
       }
-      raw_data = raw_packet_queue_.front();
+      raw_data = std::move(raw_packet_queue_.front());
       raw_packet_queue_.pop_front();
     }
     uint32_t id = 0;
     GetLidarId(raw_data.lidar_type, raw_data.handle, id);
     if (lidar_process_handlers_.find(id) == lidar_process_handlers_.end()) {
+      if (lidar_process_handlers_.size() >= kMaxSourceLidar) continue;
       lidar_process_handlers_[id].reset(new LidarPubHandler());
     }
     auto &process_handler = lidar_process_handlers_[id];
@@ -250,7 +269,7 @@ void PubHandler::RawDataProcess() {
         lidar_process_handlers_[id]->SetLidarsExtParam(lidar_extrinsics_[id]);
     }
     process_handler->PointCloudProcess(raw_data);
-    CheckTimer(id);
+    CheckTimer(id, raw_data.timestamp_sync);
   }
 }
 
@@ -271,7 +290,8 @@ uint64_t PubHandler::GetEthPacketTimestamp(uint8_t timestamp_type, uint8_t* time
     return time.stamp;
   }
 
-  return std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 /*******************************/
@@ -463,7 +483,6 @@ void LidarPubHandler::ProcessDoubleEchoPoint(RawPacket& pkt)
   LivoxLidarDoubleEchoRawPoint* raw = (LivoxLidarDoubleEchoRawPoint*)pkt.raw_data.data();
   PointXyzlt point1 = {};
   PointXyzlt point2 = {};
-  uint32_t index = 0;
   for (uint32_t i = 0; i < pkt.point_num; i++) {
     if (pkt.extrinsic_enable) {
       point1.x = raw[i].x1 / 1000.0;

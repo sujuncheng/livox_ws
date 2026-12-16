@@ -11,7 +11,7 @@
   <arg name="input_topic" default="/Odometry"/>
 
   <!-- FAST-LIO to MAVROS odometry bridge node -->
-  <node name="px4_realsense_bridge_node" pkg="px4_realsense_bridge" type="px4_realsense_bridge_node" output="screen">
+  <node name="px4_realsense_bridge_node" pkg="px4_realsense_bridge" type="px4_realsense_bridge_node" output="screen" required="true">
     <param name="input_topic" value="$(arg input_topic)"/>
   </node>
 </launch>

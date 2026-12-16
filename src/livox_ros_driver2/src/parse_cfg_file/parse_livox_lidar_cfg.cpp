@@ -25,6 +25,9 @@
 #include "parse_livox_lidar_cfg.h"
 #include <iostream>
 
+#include <arpa/inet.h>
+#include <set>
+
 namespace livox_ros {
 
 bool LivoxLidarConfigParser::Parse(std::vector<UserLivoxLidarConfig> &lidar_configs) {
@@ -40,7 +43,7 @@ bool LivoxLidarConfigParser::Parse(std::vector<UserLivoxLidarConfig> &lidar_conf
   rapidjson::Document doc;
 
   do {
-    if (doc.ParseStream(config_file).HasParseError()) {
+    if (doc.ParseStream(config_file).HasParseError() || !doc.IsObject()) {
       std::cout << "failed to parse config jason" << std::endl;
       break;
     }
@@ -54,6 +57,7 @@ bool LivoxLidarConfigParser::Parse(std::vector<UserLivoxLidarConfig> &lidar_conf
       std::cout << "failed to parse basic configs" << std::endl;
       break;
     }
+    std::fclose(raw_file);
     return true;
   } while (false);
 
@@ -64,14 +68,21 @@ bool LivoxLidarConfigParser::Parse(std::vector<UserLivoxLidarConfig> &lidar_conf
 bool LivoxLidarConfigParser::ParseUserConfigs(const rapidjson::Document &doc,
                                               std::vector<UserLivoxLidarConfig> &user_configs) {
   const rapidjson::Value &lidar_configs = doc["lidar_configs"];
+  if (lidar_configs.Size() > kMaxSourceLidar) return false;
+  std::set<uint32_t> handles;
   for (auto &config : lidar_configs.GetArray()) {
-    if (!config.HasMember("ip")) {
-      continue;
+    if (!config.IsObject() || !config.HasMember("ip") || !config["ip"].IsString()) return false;
+    for (const char *key : {"pcl_data_type", "pattern_mode", "blind_spot_set", "dual_emit_en"}) {
+      if (config.HasMember(key) && !config[key].IsInt()) return false;
     }
-    UserLivoxLidarConfig user_config;
+    UserLivoxLidarConfig user_config{};
 
     // parse user configs
-    user_config.handle = IpStringToNum(std::string(config["ip"].GetString()));
+    in_addr address{};
+    if (inet_pton(AF_INET, config["ip"].GetString(), &address) != 1 ||
+        address.s_addr == INADDR_ANY || address.s_addr == INADDR_NONE ||
+        !handles.insert(address.s_addr).second) return false;
+    user_config.handle = address.s_addr;
     if (!config.HasMember("pcl_data_type")) {
       user_config.pcl_data_type = -1;
     } else {
@@ -85,7 +96,7 @@ bool LivoxLidarConfigParser::ParseUserConfigs(const rapidjson::Document &doc,
     if (!config.HasMember("blind_spot_set")) {
       user_config.blind_spot_set = -1;
     } else {
-      user_config.blind_spot_set = static_cast<int8_t>(config["blind_spot_set"].GetInt());
+      user_config.blind_spot_set = config["blind_spot_set"].GetInt();
     }
     if (!config.HasMember("dual_emit_en")) {
       user_config.dual_emit_en = -1;
@@ -97,9 +108,9 @@ bool LivoxLidarConfigParser::ParseUserConfigs(const rapidjson::Document &doc,
     } else {
       auto &value = config["extrinsic_parameter"];
       if (!ParseExtrinsics(value, user_config.extrinsic_param)) {
-        memset(&user_config.extrinsic_param, 0, sizeof(user_config.extrinsic_param));
         std::cout << "failed to parse extrinsic parameters, ip: "
                   << IpNumToString(user_config.handle) << std::endl;
+        return false;
       }
     }
     user_config.set_bits = 0;
@@ -119,6 +130,13 @@ bool LivoxLidarConfigParser::ParseUserConfigs(const rapidjson::Document &doc,
 
 bool LivoxLidarConfigParser::ParseExtrinsics(const rapidjson::Value &value,
                                              ExtParameter &param) {
+  if (!value.IsObject()) return false;
+  for (const char *key : {"roll", "pitch", "yaw"}) {
+    if (value.HasMember(key) && !value[key].IsNumber()) return false;
+  }
+  for (const char *key : {"x", "y", "z"}) {
+    if (value.HasMember(key) && !value[key].IsInt()) return false;
+  }
   if (!value.HasMember("roll")) {
     param.roll = 0.0f;
   } else {

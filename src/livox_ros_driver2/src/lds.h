@@ -75,7 +75,7 @@ class Lds {
   double publish_freq_;
   uint8_t data_src_;
  private:
-  volatile bool request_exit_;
+  std::atomic<bool> request_exit_;
 };
 
 }  // namespace livox_ros

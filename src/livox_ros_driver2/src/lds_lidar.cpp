@@ -136,6 +136,7 @@ bool LdsLidar::InitLivoxLidar() {
   std::vector<UserLivoxLidarConfig> user_configs;
   if (!parser.Parse(user_configs)) {
     std::cout << "failed to parse user-defined config" << std::endl;
+    return false;
   }
 
   // SDK initialization
@@ -184,11 +185,11 @@ bool LdsLidar::InitLivoxLidar() {
 }
 
 void LdsLidar::SetLidarPubHandle() {
-  pub_handler().SetPointCloudsCallback(LidarCommonCallback::OnLidarPointClounCb, g_lds_ldiar);
   pub_handler().SetImuDataCallback(LidarCommonCallback::LidarImuDataCallback, g_lds_ldiar);
 
   double publish_freq = Lds::GetLdsFrequency();
   pub_handler().SetPointCloudConfig(publish_freq);
+  pub_handler().SetPointCloudsCallback(LidarCommonCallback::OnLidarPointClounCb, g_lds_ldiar);
 }
 
 bool LdsLidar::LivoxLidarStart() {
@@ -202,7 +203,9 @@ int LdsLidar::DeInitLdsLidar(void) {
   }
 
   if (lidar_summary_info_.lidar_type & kLivoxLidarType) {
+    pub_handler().Uninit();
     LivoxLidarSdkUninit();
+    is_initialized_ = false;
     printf("Livox Lidar SDK Deinit completely!\n");
   }
 

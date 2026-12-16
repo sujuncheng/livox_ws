@@ -1,0 +1,16 @@
+# 默认按文本文件处理，统一强制签入与检出均为 LF（保证 Linux/ROS 兼容）
+* text eol=lf
+
+# 显式确保 shell 脚本和 python 脚本绝不引入 CRLF
+*.sh text eol=lf
+*.py text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.launch text eol=lf
+*.yaml text eol=lf
+*.xml text eol=lf
+
+# 二进制文件不作处理
+*.png binary
+*.jpg binary
+*.pcap binary

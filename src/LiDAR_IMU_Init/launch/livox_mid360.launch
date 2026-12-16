@@ -5,7 +5,7 @@
 
 	<rosparam command="load" file="$(find lidar_imu_init)/config/mid360_O.yaml" />
 
-	<node pkg="lidar_imu_init" type="fastlio_mapping_c" name="laserMapping" output="screen" />
+	<node pkg="lidar_imu_init" type="fastlio_mapping_c" name="laserMapping" output="screen" required="true" />
 
 	<param name="point_filter_num" type="int" value="2"/>
 	<param name="max_iteration" type="int" value="5" />

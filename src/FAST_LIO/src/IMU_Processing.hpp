@@ -40,6 +40,13 @@ class ImuProcess
   ~ImuProcess();
   
   void Reset();
+  void resetIntegration() {
+    last_lidar_end_time_ = 0;
+    last_imu_.reset();
+    angvel_last.setZero();
+    acc_s_last.setZero();
+    if (imu_need_init_) b_first_frame_ = true;
+  }
   void Reset(double start_timestamp, const sensor_msgs::ImuConstPtr &lastimu);
   void set_extrinsic(const V3D &transl, const M3D &rot);
   void set_extrinsic(const V3D &transl);
@@ -74,9 +81,9 @@ class ImuProcess
   V3D mean_acc;
   V3D mean_gyr;
   V3D angvel_last;
-  V3D acc_s_last;
+  V3D acc_s_last = Zero3d;
   double start_timestamp_;
-  double last_lidar_end_time_;
+  double last_lidar_end_time_ = 0;
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
@@ -110,6 +117,8 @@ void ImuProcess::Reset()
   imu_need_init_    = true;
   start_timestamp_  = -1;
   init_iter_num     = 1;
+  last_lidar_end_time_ = 0;
+  acc_s_last.setZero();
   v_imu_.clear();
   IMUpose.clear();
   last_imu_.reset(new sensor_msgs::Imu());
@@ -189,6 +198,12 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
     // cout<<"acc norm: "<<cur_acc.norm()<<" "<<mean_acc.norm()<<endl;
 
     N ++;
+  }
+  if (!mean_acc.allFinite() || mean_acc.norm() < 1e-6) {
+    ROS_WARN_THROTTLE(1.0, "Cannot initialize gravity from IMU");
+    b_first_frame_ = true;
+    N = 1;
+    return;
   }
   state_ikfom init_state = kf_state.get_x();
   init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);
@@ -287,6 +302,10 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
     IMUpose.push_back(set_pose6d(offs_t, acc_s_last, angvel_last, imu_state.vel, imu_state.pos, imu_state.rot.toRotationMatrix()));
   }
 
+  if (IMUpose.size() < 2) {
+    pcl_out.clear();
+    return;
+  }
   /*** calculated the pos and attitude prediction at the frame-end ***/
   double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
   dt = note * (pcl_end_time - imu_end_time);
@@ -329,7 +348,7 @@ void ImuProcess::UndistortPcl(const MeasureGroup &meas, esekfom::esekf<state_ikf
       it_pcl->y = P_compensate(1);
       it_pcl->z = P_compensate(2);
 
-      if (it_pcl == pcl_out.points.begin()) break;
+      if (it_pcl == pcl_out.points.begin()) return;
     }
   }
 }
@@ -339,7 +358,8 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
   double t1,t2,t3;
   t1 = omp_get_wtime();
 
-  if(meas.imu.empty()) {return;};
+  cur_pcl_un_->clear();
+  if (meas.imu.empty()) return;
   ROS_ASSERT(meas.lidar != nullptr);
 
   if (imu_need_init_)
@@ -350,6 +370,7 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
     imu_need_init_ = true;
     
     last_imu_   = meas.imu.back();
+    last_lidar_end_time_ = meas.lidar_end_time;
 
     state_ikfom imu_state = kf_state.get_x();
     if (init_iter_num > MAX_INI_COUNT)
@@ -368,6 +389,11 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
     return;
   }
 
+  if (!last_imu_) {
+    // A dropped interval must never be integrated as a single large dt.
+    last_imu_ = meas.imu.front();
+    last_lidar_end_time_ = last_imu_->header.stamp.toSec();
+  }
   UndistortPcl(meas, kf_state, *cur_pcl_un_);
 
   t2 = omp_get_wtime();

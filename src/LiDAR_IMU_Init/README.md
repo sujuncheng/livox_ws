@@ -40,7 +40,7 @@ LiDAR_IMU_Init/
 
 ## 标定使用方式
 
-推荐直接在工作空间根目录使用一键脚本（自动启动 MAVROS 并设置飞控 IMU 为 200 Hz，且关闭里程计桥接）：
+推荐直接在工作空间根目录使用一键脚本。脚本自动启动 MAVROS，关闭里程计桥接，并与建图流程一样请求 200 Hz 的 HIGHRES_IMU 消息。预检按 ROS 端实测频率判断，默认下限为 135 Hz。
 
 ```bash
 bash start_calibration.sh
@@ -53,5 +53,7 @@ source devel/setup.bash
 roslaunch lidar_imu_init livox_mid360.launch          # 无界面（默认）
 roslaunch lidar_imu_init livox_mid360.launch rviz:=true  # 开启 RViz
 ```
+
+终端提示精标定结果保存成功后，本次结果才会替换旧文件。中止、激励不足超时和数据不连续均会保留上次的正式结果。请核对文件修改时间，忽略未完成的 `.tmp` 文件。
 
 标定完成后，将 `result/Initialization_result.txt` 中 `Refinement result` 下的外参矩阵与时间偏移填入 `src/FAST_LIO/config/mid360.yaml` 即可。

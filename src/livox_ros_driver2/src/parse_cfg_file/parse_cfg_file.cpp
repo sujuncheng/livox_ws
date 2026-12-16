@@ -43,7 +43,7 @@ bool ParseCfgFile::ParseSummaryInfo(LidarSummaryInfo& lidar_summary_info) {
   rapidjson::FileReadStream config_file(raw_file, read_buffer, sizeof(read_buffer));
   rapidjson::Document doc;
   do {
-    if (doc.ParseStream(config_file).HasParseError()) {
+    if (doc.ParseStream(config_file).HasParseError() || !doc.IsObject()) {
       break;
     }
     if (!doc.HasMember("lidar_summary_info") || !doc["lidar_summary_info"].IsObject()) {
@@ -53,7 +53,8 @@ bool ParseCfgFile::ParseSummaryInfo(LidarSummaryInfo& lidar_summary_info) {
     if (!object.HasMember("lidar_type") || !object["lidar_type"].IsUint()) {
       break;
     }
-    lidar_summary_info.lidar_type = static_cast<uint8_t>(object["lidar_type"].GetUint());
+    if (object["lidar_type"].GetUint() != kLivoxLidarType) break;
+    lidar_summary_info.lidar_type = kLivoxLidarType;
     std::fclose(raw_file);
     return true;
   } while (false);

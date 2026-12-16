@@ -9,9 +9,5 @@ int main(int argc, char** argv) {
 
   ros::spin();
 
-  if (Bridge.worker_.joinable()) {
-    Bridge.worker_.join();
-  }
-
   return 0;
 }

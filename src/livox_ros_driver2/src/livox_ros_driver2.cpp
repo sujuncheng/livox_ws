@@ -26,6 +26,7 @@
 #include <chrono>
 #include <vector>
 #include <csignal>
+#include <cmath>
 #include <thread>
 
 #include "include/livox_ros_driver2.h"
@@ -69,7 +70,11 @@ int main(int argc, char **argv) {
   livox_node.GetNode().getParam("enable_lidar_bag", lidar_bag);
   livox_node.GetNode().getParam("enable_imu_bag", imu_bag);
 
-  printf("data source:%u.\n", data_src);
+  if (!std::isfinite(publish_freq) || publish_freq <= 0) {
+    DRIVER_ERROR(livox_node, "Invalid publish frequency");
+    return EXIT_FAILURE;
+  }
+  printf("data source:%d.\n", data_src);
 
   if (publish_freq > 100.0) {
     publish_freq = 100.0;
@@ -79,6 +84,10 @@ int main(int argc, char **argv) {
     publish_freq = publish_freq;
   }
 
+  if (xfer_format != kPointCloud2Msg && xfer_format != kLivoxCustomMsg && xfer_format != kPclPxyziMsg) {
+    DRIVER_ERROR(livox_node, "Unsupported xfer_format: %d", xfer_format);
+    return EXIT_FAILURE;
+  }
   livox_node.future_ = livox_node.exit_signal_.get_future();
 
   /** Lidar data distribute control and lidar data source set */
@@ -100,9 +109,11 @@ int main(int argc, char **argv) {
       DRIVER_INFO(livox_node, "Init lds lidar successfully!");
     } else {
       DRIVER_ERROR(livox_node, "Init lds lidar failed!");
+      return EXIT_FAILURE;
     }
   } else {
     DRIVER_ERROR(livox_node, "Invalid data src (%d), please check the launch file", data_src);
+    return EXIT_FAILURE;
   }
 
   livox_node.pointclouddata_poll_thread_ = std::make_shared<std::thread>(&DriverNode::PointCloudDataPollThread, &livox_node);
@@ -196,7 +207,6 @@ RCLCPP_COMPONENTS_REGISTER_NODE(livox_ros::DriverNode)
 void DriverNode::PointCloudDataPollThread()
 {
   std::future_status status;
-  std::this_thread::sleep_for(std::chrono::seconds(3));
   do {
     lddc_ptr_->DistributePointCloudData();
     status = future_.wait_for(std::chrono::microseconds(0));
@@ -206,7 +216,6 @@ void DriverNode::PointCloudDataPollThread()
 void DriverNode::ImuDataPollThread()
 {
   std::future_status status;
-  std::this_thread::sleep_for(std::chrono::seconds(3));
   do {
     lddc_ptr_->DistributeImuData();
     status = future_.wait_for(std::chrono::microseconds(0));

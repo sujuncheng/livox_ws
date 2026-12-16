@@ -161,10 +161,7 @@ void Lddc::DistributeImuData(void) {
 
 void Lddc::PollingLidarPointCloudData(uint8_t index, LidarDevice *lidar) {
   LidarDataQueue *p_queue = &lidar->data;
-  if (p_queue == nullptr || p_queue->storage_packet == nullptr) {
-    return;
-  }
-
+  // The producer publishes the initialized storage via the atomic write index.
   while (!lds_->IsRequestExit() && !QueueIsEmpty(p_queue)) {
     if (kPointCloud2Msg == transfer_format_) {
       PublishPointcloud2(p_queue, index);
@@ -199,7 +196,7 @@ void Lddc::PrepareExit(void) {
 }
 
 void Lddc::PublishPointcloud2(LidarDataQueue *queue, uint8_t index) {
-  while(!QueueIsEmpty(queue)) {
+  while (!lds_->IsRequestExit() && !QueueIsEmpty(queue)) {
     StoragePacket pkg;
     QueuePop(queue, &pkg);
     if (pkg.points.empty()) {
@@ -215,7 +212,7 @@ void Lddc::PublishPointcloud2(LidarDataQueue *queue, uint8_t index) {
 }
 
 void Lddc::PublishCustomPointcloud(LidarDataQueue *queue, uint8_t index) {
-  while(!QueueIsEmpty(queue)) {
+  while (!lds_->IsRequestExit() && !QueueIsEmpty(queue)) {
     StoragePacket pkg;
     QueuePop(queue, &pkg);
     if (pkg.points.empty()) {
@@ -242,7 +239,7 @@ void Lddc::PublishPclMsg(LidarDataQueue *queue, uint8_t index) {
   first_log = false;
   return;
 #endif
-  while(!QueueIsEmpty(queue)) {
+  while (!lds_->IsRequestExit() && !QueueIsEmpty(queue)) {
     StoragePacket pkg;
     QueuePop(queue, &pkg);
     if (pkg.points.empty()) {
@@ -311,7 +308,7 @@ void Lddc::InitPointcloud2Msg(const StoragePacket& pkg, PointCloud2& cloud, uint
   }
 
   #ifdef BUILDING_ROS1
-      cloud.header.stamp = ros::Time( timestamp / 1000000000.0);
+      cloud.header.stamp.fromNSec(timestamp);
   #elif defined BUILDING_ROS2
       cloud.header.stamp = rclcpp::Time(timestamp);
   #endif
@@ -367,7 +364,7 @@ void Lddc::InitCustomMsg(CustomMsg& livox_msg, const StoragePacket& pkg, uint8_t
   livox_msg.timebase = timestamp;
 
 #ifdef BUILDING_ROS1
-  livox_msg.header.stamp = ros::Time(timestamp / 1000000000.0);
+  livox_msg.header.stamp.fromNSec(timestamp);
 #elif defined BUILDING_ROS2
   livox_msg.header.stamp = rclcpp::Time(timestamp);
 #endif
@@ -385,6 +382,9 @@ void Lddc::FillPointsToCustomMsg(CustomMsg& livox_msg, const StoragePacket& pkg)
   uint32_t points_num = pkg.points_num;
   const std::vector<PointXyzlt>& points = pkg.points;
   for (uint32_t i = 0; i < points_num; ++i) {
+    if (points[i].offset_time < pkg.base_time || points[i].offset_time - pkg.base_time > UINT32_MAX) {
+      continue;
+    }
     CustomPoint point;
     point.x = points[i].x;
     point.y = points[i].y;
@@ -396,6 +396,7 @@ void Lddc::FillPointsToCustomMsg(CustomMsg& livox_msg, const StoragePacket& pkg)
 
     livox_msg.points.push_back(std::move(point));
   }
+  livox_msg.point_num = livox_msg.points.size();
 }
 
 void Lddc::PublishCustomPointData(const CustomMsg& livox_msg, const uint8_t index) {
@@ -482,7 +483,7 @@ void Lddc::InitImuMsg(const ImuData& imu_data, ImuMsg& imu_msg, uint64_t& timest
 
   timestamp = imu_data.time_stamp;
 #ifdef BUILDING_ROS1
-  imu_msg.header.stamp = ros::Time(timestamp / 1000000000.0);  // to ros time stamp
+  imu_msg.header.stamp.fromNSec(timestamp);  // to ros time stamp
 #elif defined BUILDING_ROS2
   imu_msg.header.stamp = rclcpp::Time(timestamp);  // to ros time stamp
 #endif

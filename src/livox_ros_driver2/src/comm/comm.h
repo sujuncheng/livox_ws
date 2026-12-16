@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <atomic>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -194,6 +195,7 @@ typedef struct {
   LidarProtoType lidar_type;
   uint32_t handle;
   bool extrinsic_enable;
+  bool timestamp_sync;
   uint32_t point_num;
   uint8_t data_type;
   uint8_t line_num;
@@ -203,11 +205,11 @@ typedef struct {
 } RawPacket;
 
 typedef struct {
-  StoragePacket *storage_packet;
-  volatile uint32_t rd_idx;
-  volatile uint32_t wr_idx;
-  uint32_t mask;
-  uint32_t size; /**< must be power of 2. */
+  StoragePacket *storage_packet = nullptr;
+  std::atomic<uint32_t> rd_idx{0};
+  std::atomic<uint32_t> wr_idx{0};
+  uint32_t mask = 0;
+  uint32_t size = 0; /**< must be power of 2. */
 } LidarDataQueue;
 
 /*****************************/
@@ -278,7 +280,7 @@ typedef struct {
   //   uint8_t handle : 4;  // handle for LivoxLidarType::kIndustryLidarType
   // };
   uint8_t data_src;                  /**< From raw lidar or livox file. */
-  volatile LidarConnectState connect_state;
+  std::atomic<LidarConnectState> connect_state{kConnectStateOff};
   // DeviceInfo info;
 
   LidarDataQueue data;
